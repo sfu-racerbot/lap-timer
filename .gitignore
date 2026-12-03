@@ -1,0 +1,48 @@
+# PlatformIO (build output, downloaded libraries, IDE-generated config)
+.pio/
+.pioenvs/
+.piolibdeps/
+firmware/.vscode/
+*.elf
+*.hex
+*.bin
+*.o
+
+# Node / Vite
+node_modules/
+dist/
+dist-ssr/
+coverage/
+.vite/
+*.tsbuildinfo
+*.local
+
+# Credentials and environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.*
+credentials.*
+
+# Editors and machine-specific files
+.vscode/
+!.vscode/extensions.json
+.idea/
+*.code-workspace
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs and temporary files
+*.log
+npm-debug.log*
+*.tmp
+*.temp
+tmp/
+temp/

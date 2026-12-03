@@ -1,0 +1,71 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-ink: #0b0d10;
+  --color-panel: #13161b;
+  --color-raise: #1a1e25;
+  --color-line: #262b33;
+  --color-mute: #8b93a0;
+  --color-soft: #c3c9d2;
+  --color-text: #f1f3f5;
+  --color-red: #e10600;
+  --color-red-dim: #7a1210;
+  --color-green: #22c55e;
+  --color-amber: #f5a524;
+
+  --font-sans: 'Inter Variable', system-ui, sans-serif;
+  --font-display: 'Barlow Condensed', 'Arial Narrow', sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+body {
+  background: var(--color-ink);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1, 'zero' 1;
+}
+
+.label {
+  font-family: var(--font-display);
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--color-mute);
+}
+
+/* Hatched band used only for simulation mode */
+.sim-hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgb(245 165 36 / 0.95) 0 14px,
+    rgb(20 16 8) 14px 28px
+  );
+}
+
+/* Kerb stripe accent under the header */
+.kerb {
+  background-image: repeating-linear-gradient(90deg, var(--color-red) 0 28px, #f1f3f5 28px 56px);
+}
+
+@keyframes flash-in {
+  from { background-color: rgb(34 197 94 / 0.25); }
+  to { background-color: transparent; }
+}
+.flash { animation: flash-in 1.6s ease-out; }
+
+:focus-visible {
+  outline: 2px solid var(--color-red);
+  outline-offset: 2px;
+}

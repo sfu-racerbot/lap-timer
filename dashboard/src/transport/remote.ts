@@ -32,6 +32,14 @@ export interface SessionMetaPayload {
 /** Errors that will not fix themselves by retrying. */
 class FatalStreamError extends Error {}
 
+/**
+ * When the API sits behind single sign-on (Cloudflare Access), an expired
+ * sign-in turns every API call into a redirect to the login page. Requests use
+ * redirect: 'manual' so this shows up as a clear message, not a CORS error.
+ */
+export const SIGN_IN_MESSAGE = 'Your sign-in has expired: reload the page to sign in again.';
+const isSignInRedirect = (res: Response) => res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400);
+
 export function newClientId(): string {
   const bytes = new Uint8Array(12);
   crypto.getRandomValues(bytes);
@@ -85,7 +93,9 @@ export class RemoteTransport implements Transport {
       headers: this.headers({ accept: 'text/event-stream' }),
       signal: this.abort.signal,
       cache: 'no-store',
+      redirect: 'manual',
     });
+    if (isSignInRedirect(res)) throw new FatalStreamError(SIGN_IN_MESSAGE);
     if (res.status === 401 || res.status === 403) throw new FatalStreamError('Not authorised: check the access token.');
     if (res.status === 404) throw new FatalStreamError(`Timer "${this.opts.timerId}" is not registered on the server.`);
     if (!res.ok || !res.body) throw new Error(`Server returned ${res.status}`);
@@ -165,7 +175,9 @@ export class RemoteTransport implements Transport {
         method: 'POST',
         headers: this.headers({ 'content-type': 'application/json' }),
         body: JSON.stringify({ client: this.clientId, line: cmd, ...(meta ? { meta } : {}) }),
+        redirect: 'manual',
       });
+      if (isSignInRedirect(res)) throw new Error(SIGN_IN_MESSAGE);
       if (!res.ok) {
         let error = `HTTP ${res.status}`;
         try {
@@ -177,7 +189,7 @@ export class RemoteTransport implements Transport {
           error === 'timer_offline'
             ? 'The timer is offline (not reporting to the server).'
             : error === 'unauthorized'
-              ? 'Not authorised to control this timer (operator token required).'
+              ? 'Not authorised to control this timer (operator token or operator sign-in required).'
               : `Server rejected the command: ${error}`,
         );
       }
@@ -207,7 +219,12 @@ export interface TimerSummary {
 }
 
 export async function fetchJson<T>(url: string, token?: string, fetchImpl: typeof fetch = fetch): Promise<T> {
-  const res = await fetchImpl(url, { headers: token ? { authorization: `Bearer ${token}` } : {}, cache: 'no-store' });
+  const res = await fetchImpl(url, {
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+    cache: 'no-store',
+    redirect: 'manual',
+  });
+  if (isSignInRedirect(res)) throw new Error(SIGN_IN_MESSAGE);
   if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
   return (await res.json()) as T;
 }

@@ -4,12 +4,9 @@
 
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type { PersistedState } from './types.ts';
+import type { PersistedState, Store } from './types.ts';
 
-export interface Store {
-  load(): Promise<PersistedState | null>;
-  save(state: PersistedState): Promise<void>;
-}
+export type { Store } from './types.ts';
 
 export class MemoryStore implements Store {
   state: PersistedState | null = null;

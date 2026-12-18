@@ -1,0 +1,4 @@
+# Copy to .dev.vars (gitignored) for `npm run dev`. Never commit real values.
+RB_DEVICES=[{"id":"sim-01","secret":"<64 hex from npm run add-device>"}]
+RB_OPERATOR_TOKEN=<long random token for local testing>
+RB_BASE_PATH=/lap-timer

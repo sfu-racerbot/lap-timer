@@ -7,6 +7,8 @@ Two timer boards are supported from one codebase:
 * **ESP32** (new, v2): times laps on the board and sends them over **Wi-Fi** to a backend, so the dashboard can be hosted on the website (sfuracerbot.ca) and watched from anywhere. USB still works.
 * **Arduino UNO R3** (v1, unchanged): USB only, fully offline. It is kept as the fallback.
 
+The dashboard can be dropped into the static **Astro** website at `sfuracerbot.ca/lap-timer/` without rewriting it, and a Cloudflare Workers backend is prepared for it (pending approval). See [docs/ASTRO_INTEGRATION.md](docs/ASTRO_INTEGRATION.md).
+
 > **Hardware status:** the firmware, backend and dashboard have been tested in software only. No ESP32 has been flashed yet. No physical hardware validation has been done yet. The receiver's output polarity, supply voltages and laser rating are **unverified**. Work through [docs/HARDWARE_TESTING.md](docs/HARDWARE_TESTING.md) before relying on any measurement.
 
 ## Platforms and connections
@@ -20,12 +22,12 @@ Two timer boards are supported from one codebase:
 | Race formats (laps / time limit) | finish decided by the dashboard | finish decided on the timer |
 | Settings storage | EEPROM | NVS flash |
 
-The ESP32 path is: timer → Wi-Fi → **backend** (stores results, relays commands) → dashboard in any browser. Production hosting on sfuracerbot.ca is **not configured yet**. [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) lists what's needed. Until then, run the reference backend in `backend/` on a laptop.
+The ESP32 path is: timer → Wi-Fi → **backend** (stores results, relays commands) → dashboard in any browser. Production hosting on sfuracerbot.ca is **prepared but not deployed**: static dashboard files for the Astro site, plus a Cloudflare Worker for the API ([docs/ASTRO_INTEGRATION.md](docs/ASTRO_INTEGRATION.md)). [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) lists what's still needed. Until then, run the reference backend in `backend/` on a laptop.
 
 ## Contents
 
 ```
-Racerbot-Lap-Timing/
+lap-timer/
 ├── firmware/                 PlatformIO project
 │   ├── platformio.ini        envs: uno, esp32dev (build/upload), simavr (unit tests)
 │   ├── include/              FirmwareConfig.h (UNO), Esp32Config.h, RootCA.example.h
@@ -35,8 +37,10 @@ Racerbot-Lap-Timing/
 │   ├── src/esp32/            ESP32: ISR, serial protocol, NVS, Wi-Fi + sync task
 │   └── test/                 Unity tests (simavr emulator; also compile for ESP32)
 ├── backend/                  reference backend (Node, no runtime dependencies)
+│   └── cloudflare/           the same backend as a Cloudflare Worker + Durable Object
 ├── dashboard/                React + TypeScript + Vite + Tailwind
 │   ├── src/                  protocol, engine, transports (USB, network), race, simulator, views
+│   ├── scripts/              build-for-astro.mjs (static build for sfuracerbot.ca/lap-timer/)
 │   └── tests/                Vitest suites
 └── docs/
     ├── WIRING.md             wiring + voltage setup (UNO and ESP32)
@@ -45,6 +49,7 @@ Racerbot-Lap-Timing/
     ├── ESP32_SETUP.md        board identification, flashing, Wi-Fi provisioning
     ├── RACE_FORMATS.md       race rules, single-beam limits, open questions
     ├── DEPLOYMENT.md         sfuracerbot.ca hosting plan and outstanding requirements
+    ├── ASTRO_INTEGRATION.md  adding the dashboard + API to the Astro site (auth, deploy)
     ├── HARDWARE_TESTING.md   physical validation checklist
     └── SYSTEM_ARCHITECTURE.md
 ```
@@ -94,23 +99,23 @@ If you installed PlatformIO through the VS Code extension, `pio` may not be on y
 
 ### 0. Clone the repository
 
-The repository is private, so you need to accept the collaborator invitation first (check your email or https://github.com/notifications).
+The official repository is https://github.com/sfu-racerbot/lap-timer. Pushing needs write access from a repository admin. Changes go in through branches and pull requests; never push directly to `main`.
 
 ```powershell
-git clone https://github.com/<owner>/Racerbot-Lap-Timing.git
-cd Racerbot-Lap-Timing
+git clone https://github.com/sfu-racerbot/lap-timer.git
+cd lap-timer
 ```
 
-Replace `<owner>` with the GitHub account that hosts the repository. Git will prompt you to sign in to GitHub the first time.
+Git will prompt you to sign in to GitHub the first time.
 
-All commands below are run from the repository root (the `Racerbot-Lap-Timing` folder).
+All commands below are run from the repository root.
 
 ### 1. Dashboard
 
 ```powershell
 cd dashboard
 npm install          # first time only (needs internet once; offline afterwards)
-npm test             # optional: confirm everything works (73 tests)
+npm test             # optional: confirm everything works (74 tests)
 npm run dev          # opens on http://localhost:5173
 ```
 
@@ -202,13 +207,21 @@ cd ..\dashboard
 npm test
 npm run build
 
+# Dashboard build for the Astro website (sub-path /lap-timer/)
+npm run build:astro -- --path /lap-timer/
+
 # Backend (includes end-to-end tests: virtual ESP32 + backend + dashboard)
 cd ..\backend
 npm test
 npm run typecheck
+
+# Cloudflare Worker: typecheck and bundle only (dry run, deploys nothing)
+cd cloudflare
+npm ci
+npm run check
 ```
 
-Last run on 2026-12-17 (Windows 11, Node 26.13.1):
+Last run on 2026-12-17 (Windows 11, Node 26.13.1, wrangler 4.176):
 
 | Check | Result |
 |---|---|
@@ -216,9 +229,12 @@ Last run on 2026-12-17 (Windows 11, Node 26.13.1):
 | `pio run -e esp32dev` | Success. RAM 70,332 B (21.5%), flash 921,829 B (70.3% of the 1.25 MB app partition) |
 | `pio test -e simavr` | 52/52 passed: `test_lapcore` 19, `test_command_parser` 6, `test_racecore` 8, `test_netcore_crypto` 6, `test_netcore_outbox` 5, `test_netcore_protocol` 8 |
 | `pio test -e esp32dev --without-testing` | All 6 suites compile for ESP32 (not run: no board) |
-| dashboard `npm test` | 73/73 passed in 6 files |
-| dashboard `npm run build` | Success |
-| backend `npm test` / `typecheck` | 36/36 passed in 4 files / clean |
+| dashboard `npm test` | 74/74 passed in 6 files |
+| dashboard `npm run build` / `build:astro` | Success / success (assets and API under `/lap-timer/`) |
+| backend `npm test` / `typecheck` | 44/44 passed in 5 files / clean |
+| Worker `npm run check` | Typecheck clean, bundle 38.5 KiB (dry run) |
+| Worker in local Workers runtime (`wrangler dev`) | Simulated ESP32 under `/lap-timer`: signed sync, remote start, race finish, ranking; state survived a restart |
+| Astro integration | Real Astro 5 static build served the dashboard and assets at `/lap-timer/` |
 | Live smoke test | `npm start` + `npm run sim:timer` over real HTTP: signed sync, remote start, 2-lap race finish, ranking of 2 heats |
 
 These are software results only. They don't show that the physical sensor, wiring or timing accuracy work.
@@ -272,4 +288,4 @@ None of these have been done yet. The full checklist with tables to fill in is [
 * [docs/SYSTEM_ARCHITECTURE.md](docs/SYSTEM_ARCHITECTURE.md): design and the timing-accuracy reasoning
 * [docs/SERIAL_PROTOCOL.md](docs/SERIAL_PROTOCOL.md): the full protocol
 * [docs/HARDWARE_TESTING.md](docs/HARDWARE_TESTING.md): validation checklist (§10: ESP32)
-* [docs/NETWORK_API.md](docs/NETWORK_API.md), [docs/ESP32_SETUP.md](docs/ESP32_SETUP.md), [docs/RACE_FORMATS.md](docs/RACE_FORMATS.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+* [docs/NETWORK_API.md](docs/NETWORK_API.md), [docs/ESP32_SETUP.md](docs/ESP32_SETUP.md), [docs/RACE_FORMATS.md](docs/RACE_FORMATS.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/ASTRO_INTEGRATION.md](docs/ASTRO_INTEGRATION.md)

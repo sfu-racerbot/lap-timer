@@ -139,6 +139,23 @@ describe('RemoteTransport', () => {
   });
 });
 
+describe('single sign-on (Cloudflare Access) expiry', () => {
+  it('reports an expired sign-in instead of a network error', async () => {
+    const redirects: (RequestRedirect | undefined)[] = [];
+    const fetchImpl = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      redirects.push(init?.redirect);
+      return new Response(null, { status: 302, headers: { location: 'https://team.cloudflareaccess.com/login' } });
+    }) as typeof fetch;
+    const t = new RemoteTransport({ apiBase: '/lap-timer/api/v1', timerId: 'lt-01', fetch: fetchImpl, clientId: 'client-0123456789' });
+    transports.push(t);
+    await expect(t.open({ onData: () => undefined, onClose: () => undefined })).rejects.toThrow(/reload the page to sign in/);
+    await expect(t.write('{"cmd":"stop","id":1}\n')).rejects.toThrow(/reload the page to sign in/);
+    const { listTimers } = await import('../src/transport/remote');
+    await expect(listTimers('/lap-timer/api/v1', undefined, fetchImpl)).rejects.toThrow(/reload the page to sign in/);
+    expect(redirects.every((r) => r === 'manual')).toBe(true);
+  });
+});
+
 describe('protocol additions', () => {
   it('parses finish and net messages and the hello capability flags', () => {
     expect(parseDeviceLine('{"type":"finish","seq":3,"sid":9,"laps":3,"t":5,"us":28500000,"why":"laps"}').ok).toBe(true);

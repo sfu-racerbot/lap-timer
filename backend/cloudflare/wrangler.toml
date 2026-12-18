@@ -1,0 +1,43 @@
+# Cloudflare Workers deployment of the lap timer backend.
+# PENDING APPROVAL: nothing here is deployed. Fill in the commented parts once
+# Bryan / the Cloudflare account owner confirm the plan (docs/DEPLOYMENT.md).
+
+name = "racerbot-lap-timer"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+
+# Not reachable on *.workers.dev: that hostname would bypass Cloudflare Access.
+workers_dev = false
+preview_urls = false
+
+# Serve the API under the website's own origin, next to the static Astro site:
+#   https://sfuracerbot.ca/lap-timer/api/v1/...   (dashboard at /lap-timer/)
+# Uncomment after approval (the zone must be in the same Cloudflare account):
+# routes = [
+#   { pattern = "sfuracerbot.ca/lap-timer/api/*", zone_name = "sfuracerbot.ca" },
+# ]
+
+[vars]
+RB_BASE_PATH = "/lap-timer"
+RB_CORS_ORIGINS = ""
+# Cloudflare Access (recommended). Both values come from the Access application.
+RB_ACCESS_TEAM_DOMAIN = ""
+RB_ACCESS_AUD = ""
+# Emails allowed to start/stop timers; empty = every user Access lets in.
+RB_OPERATOR_EMAILS = ""
+
+# Secrets (never in this file or the repository):
+#   npx wrangler secret put RB_DEVICES          # JSON array from `npm run add-device` (backend/devices.json)
+#   npx wrangler secret put RB_OPERATOR_TOKEN   # optional, if not using Access
+#   npx wrangler secret put RB_VIEWER_TOKEN     # optional
+
+[[durable_objects.bindings]]
+name = "LAP_TIMER"
+class_name = "LapTimerHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LapTimerHub"]
+
+[observability]
+enabled = true

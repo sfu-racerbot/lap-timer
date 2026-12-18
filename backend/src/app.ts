@@ -2,6 +2,7 @@
 // (Request -> Response). The same handler can run under Node (server.ts) or,
 // after replacing the store, in a Cloudflare Worker. API: docs/NETWORK_API.md.
 
+import type { AccessIdentity } from './access.ts';
 import { safeEqual, signResponse, verifyDeviceRequest } from './auth.ts';
 import { TimerHub, type Subscriber } from './hub.ts';
 import type { BrowserMessage, SyncBody } from './types.ts';
@@ -16,6 +17,19 @@ export interface AppOptions {
   corsOrigins?: string[];
   now?: () => number;
   keepAliveMs?: number;
+  /**
+   * Path prefix the API is mounted under, e.g. "/lap-timer" when a Worker
+   * route serves https://sfuracerbot.ca/lap-timer/api/v1/... The device still
+   * signs the path "/api/v1/device/sync" (docs/NETWORK_API.md §1.1).
+   */
+  basePath?: string;
+  /**
+   * Optional single sign-on (Cloudflare Access, see access.ts). When set, a
+   * browser request needs a valid identity (or a configured bearer token).
+   */
+  access?: { identify(req: Request): Promise<AccessIdentity | null> };
+  /** With access: emails allowed to control timers. Empty = every signed-in user. */
+  operatorEmails?: string[];
 }
 
 const MAX_DEVICE_BODY = 64 * 1024;
@@ -49,16 +63,27 @@ export function createApp(opts: AppOptions) {
     return h && h.startsWith('Bearer ') ? h.slice(7).trim() : null;
   }
 
-  function canView(req: Request): boolean {
-    if (!opts.viewerToken) return true;
+  const basePath = (opts.basePath ?? '').replace(/\/+$/, '');
+  const operatorEmails = (opts.operatorEmails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean);
+
+  function tokenIs(req: Request, token: string | undefined): boolean {
     const t = bearer(req);
-    return !!t && (safeEqual(t, opts.viewerToken) || (!!opts.operatorToken && safeEqual(t, opts.operatorToken)));
+    return !!t && !!token && safeEqual(t, token);
   }
 
-  function canOperate(req: Request): boolean {
-    if (!opts.operatorToken) return canView(req);
-    const t = bearer(req);
-    return !!t && safeEqual(t, opts.operatorToken);
+  async function canView(req: Request): Promise<boolean> {
+    if (tokenIs(req, opts.viewerToken) || tokenIs(req, opts.operatorToken)) return true;
+    if (opts.access) return (await opts.access.identify(req)) !== null;
+    return !opts.viewerToken;
+  }
+
+  async function canOperate(req: Request): Promise<boolean> {
+    if (tokenIs(req, opts.operatorToken)) return true;
+    if (opts.access) {
+      const who = await opts.access.identify(req);
+      return !!who && (operatorEmails.length === 0 || operatorEmails.includes(who.email));
+    }
+    return opts.operatorToken ? false : canView(req);
   }
 
   function cors(req: Request): Record<string, string> {
@@ -176,7 +201,7 @@ export function createApp(opts: AppOptions) {
 
   async function postCommand(req: Request, timerId: string): Promise<Response> {
     const h = cors(req);
-    if (!canOperate(req)) return json({ error: 'unauthorized' }, 401, h);
+    if (!(await canOperate(req))) return json({ error: 'unauthorized' }, 401, h);
     const raw = await readLimited(req, MAX_BROWSER_BODY);
     if (!raw) return json({ error: 'body_too_large' }, 413, h);
     let body: { client?: unknown; line?: unknown; meta?: unknown };
@@ -200,7 +225,11 @@ export function createApp(opts: AppOptions) {
     },
     async fetch(req: Request): Promise<Response> {
       const url = new URL(req.url);
-      const path = url.pathname.replace(/\/+$/, '') || '/';
+      let path = url.pathname.replace(/\/+$/, '') || '/';
+      if (basePath) {
+        if (path !== basePath && !path.startsWith(basePath + '/')) return json({ error: 'not_found' }, 404);
+        path = path.slice(basePath.length) || '/';
+      }
       try {
         if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(req) });
 
@@ -211,7 +240,7 @@ export function createApp(opts: AppOptions) {
 
         if (!path.startsWith('/api/v1/timers')) return json({ error: 'not_found' }, 404);
         const h = cors(req);
-        if (!canView(req)) return json({ error: 'unauthorized' }, 401, h);
+        if (!(await canView(req))) return json({ error: 'unauthorized' }, 401, h);
         const parts = path.split('/').slice(4); // after /api/v1/timers
         if (parts.length === 0) return json(hub.timerList(), 200, h);
         const timerId = decodeURIComponent(parts[0]);

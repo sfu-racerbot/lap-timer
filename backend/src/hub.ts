@@ -10,7 +10,7 @@
 // crossing timestamps. Contract: docs/NETWORK_API.md.
 
 import { groupRaces, rankHeats, type Finish, type RaceInfo, type RaceResult } from '../../dashboard/src/race/race.ts';
-import type { Store } from './store.ts';
+import type { Store } from './types.ts';
 import type {
   BrowserMessage,
   DeviceConfig,

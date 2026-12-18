@@ -73,6 +73,13 @@ export interface DeviceEvent {
   [k: string]: unknown;
 }
 
+/** Persistence of the hub's state (one JSON document). Implementations:
+ *  MemoryStore/FileStore (store.ts, Node) and KvStore (kvStore.ts, Workers). */
+export interface Store {
+  load(): Promise<PersistedState | null>;
+  save(state: PersistedState): Promise<void>;
+}
+
 /** A message for browsers, in device-protocol shape minus `seq`. */
 export type BrowserMessage = { type: string } & Record<string, unknown>;
 

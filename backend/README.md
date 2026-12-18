@@ -7,7 +7,10 @@ A small, dependency-free Node server that implements the lap timer's network con
 * keeps session history and race standings,
 * serves the built dashboard on the same origin.
 
-It is the **reference** for the production backend on sfuracerbot.ca. That host is not decided yet (see [../docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md)). Use this backend for local testing, trackside use on a laptop, and as the porting source. `src/app.ts`, `src/auth.ts` and `src/hub.ts` use only Web-standard APIs and are meant to move to a Cloudflare Worker with a Durable Object.
+Two ways to run the same code:
+
+* **Node** (`npm start`): local testing, trackside use on a laptop, and the test suite.
+* **Cloudflare Workers** (`cloudflare/`): the prepared production option for sfuracerbot.ca, **pending approval**. `src/app.ts`, `auth.ts`, `access.ts`, `hub.ts` and `kvStore.ts` run unchanged inside a Worker and one Durable Object. See [../docs/ASTRO_INTEGRATION.md](../docs/ASTRO_INTEGRATION.md) §2 and §3.
 
 ## Requirements
 
@@ -48,8 +51,9 @@ Environment variables: see [../docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md#referen
 ## Tests
 
 ```powershell
-npm test          # 36 tests: auth, hub, HTTP API, end-to-end (virtual ESP32 + backend + dashboard)
+npm test          # 44 tests: auth, hub, HTTP API, Cloudflare pieces, end-to-end (virtual ESP32 + backend + dashboard)
 npm run typecheck
+cd cloudflare; npm ci; npm run check   # Worker typecheck + bundle (dry run, nothing deployed)
 ```
 
 The end-to-end tests (`test/integration.test.ts`) drive the real dashboard controller and engine, this backend's HTTP handler, and `tools/virtualTimer.ts`. That last one is a TypeScript model of the ESP32's net task on top of the dashboard's port of the timing core. The tests cover race finish and winners, lost responses (no duplicate laps), offline buffering, a second browser spectating, a backend restart, and history import.
@@ -61,7 +65,10 @@ The end-to-end tests (`test/integration.test.ts`) drive the real dashboard contr
 | `src/auth.ts` | HMAC-SHA256 request/response signing (WebCrypto) |
 | `src/hub.ts` | Timer state: exactly-once events, command queue, sessions, browser fan-out, poll rate |
 | `src/app.ts` | HTTP routes as a `fetch(Request) → Response` handler |
-| `src/store.ts` | Memory and atomic-file persistence |
+| `src/store.ts` | Memory and atomic-file persistence (Node) |
+| `src/kvStore.ts` | Chunked, atomic persistence on Durable Object storage |
+| `src/access.ts` | Cloudflare Access sign-in verification (optional) |
+| `cloudflare/` | Worker + Durable Object wrapper, `wrangler.toml` |
 | `src/server.ts` | Node HTTP adapter and static file serving |
 | `src/cli.ts` | `add-device` |
 | `tools/virtualTimer.ts`, `tools/simTimer.ts` | Simulated ESP32 for tests and demos |

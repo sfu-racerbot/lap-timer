@@ -12,17 +12,22 @@ const VIEWS: { id: ViewName; label: string }[] = [
   { id: 'settings', label: 'Settings' },
 ];
 
+function prefsTimerOk(id: string): boolean {
+  return /^[A-Za-z0-9_-]{1,32}$/.test(id);
+}
+
 export function Header({ view, onView }: { view: ViewName; onView(v: ViewName): void }) {
   const c = useController();
-  const { link, session, sim } = useSnapshot();
+  const { link, session, sim, remote } = useSnapshot();
+  const isRemote = link.mode === 'remote';
 
   const linkPill =
     link.status === 'connected'
       ? link.stale
         ? { value: 'No data', tone: 'amber' as const, pulse: true }
-        : { value: sim ? 'Simulated' : 'Connected', tone: sim ? ('amber' as const) : ('green' as const) }
+        : { value: sim ? 'Simulated' : isRemote ? 'Network' : 'USB', tone: sim ? ('amber' as const) : ('green' as const) }
       : link.status === 'connecting'
-        ? { value: 'Connecting', tone: 'amber' as const, pulse: true }
+        ? { value: remote.stream === 'retrying' ? 'Reconnecting' : 'Connecting', tone: 'amber' as const, pulse: true }
         : { value: 'Offline', tone: 'mute' as const };
 
   const sensorPill =
@@ -84,9 +89,16 @@ export function Header({ view, onView }: { view: ViewName; onView(v: ViewName): 
                 variant="primary"
                 onClick={() => void c.connectSerial()}
                 disabled={!webSerialSupported()}
-                title={webSerialSupported() ? 'Choose the Arduino serial port' : 'Web Serial needs Chrome or Edge'}
+                title={webSerialSupported() ? 'Choose the timer’s USB serial port (UNO or ESP32)' : 'Web Serial needs Chrome or Edge'}
               >
-                Connect Arduino
+                Connect USB
+              </Button>
+              <Button
+                onClick={() => void c.connectRemote()}
+                disabled={!prefsTimerOk(c.getSnapshot().prefs.timerId)}
+                title="Connect to the Wi-Fi timer through the website backend (Settings → Network timer)"
+              >
+                Network timer
               </Button>
               <Button onClick={() => void c.startSimulation()}>Simulation</Button>
             </>

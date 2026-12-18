@@ -108,8 +108,45 @@ If the clock error is consistent and significant, a calibration factor can be ad
 | 9.5 | Laptop sleep or lid close during a session | Behaves as in 9.2/9.3 | |
 | 9.6 | Power-cycle the UNO | Boot # increments, and settings persist (EEPROM) | |
 
+## 10. ESP32 timer (firmware 2.0.0-esp32)
+
+Run §1–§8 again with the ESP32, reading *GPIO 27* wherever the tables say *D2*. The ESP32 is a **3.3 V** part, so §10.1 must pass before the receiver's DOUT is connected. Setup steps: [ESP32_SETUP.md](ESP32_SETUP.md).
+
+### 10.1 Board and voltage
+
+| # | Check | Expected | Result | Pass |
+|---|---|---|---|---|
+| 10.1.1 | Module, chip, flash size, USB-serial chip (ESP32_SETUP §1) | classic ESP32, ≥ 4 MB (else adjust partitions) | | |
+| 10.1.2 | 3V3 pin with USB connected | 3.2–3.4 V | | |
+| 10.1.3 | Receiver DOUT, beam on and beam blocked, with the receiver powered as wired for the ESP32 | **never above 3.3 V** | | |
+| 10.1.4 | Receiver works reliably on 3.3 V (if powered from 3V3) | detects every pass in §6 | | |
+
+### 10.2 Network link
+
+| # | Check | Expected | Result |
+|---|---|---|---|
+| 10.2.1 | Provision with `net_config` (USB) | `ack ok`, `net.wifi = connected`, `ok` counting up | |
+| 10.2.2 | `net_status` never shows the password or key | only `pass_set`/`key_set` | |
+| 10.2.3 | Website (Network timer): start, 10 laps, stop | Website laps identical to the USB log (same `us` values) | |
+| 10.2.4 | Lap delivery delay (stopwatch from crossing to website row) | about 1 s or less on a good link; record it | |
+| 10.2.5 | Turn the Wi-Fi router/hotspot off for 2 min during a session, then on | Timing continues; laps appear after reconnect, none duplicated or missing; `pending` returns to 0 | |
+| 10.2.6 | Stop the backend for 2 min during a session, then restart it | As 10.2.5 | |
+| 10.2.7 | Power-cycle the ESP32 mid-session | Website marks the session *interrupted*, delivered laps kept, boot # increments, settings and network config persist | |
+| 10.2.8 | Wrong key provisioned | `err` = `http_401_bad_signature`, no data accepted | |
+| 10.2.9 | Weakest-signal spot at the track (`rssi`) | record dBm; > −75 dBm preferred | |
+| 10.2.10 | 30-minute networked session | no `dropped` events, `fail` count recorded | |
+| 10.2.11 | Connecting USB (dashboard) while networked | Record whether the board resets on port open (auto-reset circuit) | |
+
+### 10.3 Race format
+
+| # | Check | Expected | Result |
+|---|---|---|---|
+| 10.3.1 | 3-lap race heat | Heat stops itself on the 3rd lap; a 4th crossing is not counted | |
+| 10.3.2 | Two heats of the same race | Standings and winner shown in History and `/races` | |
+
 ## Sign-off
 
 | Tester | Date | Firmware | Dashboard commit | Notes |
 |---|---|---|---|---|
-| | | 1.0.0 | | |
+| | | 1.0.0 (UNO) | | |
+| | | 2.0.0-esp32 | | |

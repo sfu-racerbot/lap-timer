@@ -2,14 +2,17 @@ import type { Command, DeviceMessage, MessageType } from './types';
 
 export type ParseResult = { ok: true; msg: DeviceMessage } | { ok: false; error: string };
 
-type FieldKind = 'uint' | 'string' | 'bool' | 'bit' | 'state';
+type FieldKind = 'uint' | 'int' | 'string' | 'bool' | 'bit' | 'state';
 type Schema = Record<string, FieldKind>;
 
 const STATES = new Set(['idle', 'armed', 'running', 'stopped']);
 
 // Required fields per message type ('?' suffix = optional).
 const SCHEMAS: Record<MessageType, Schema> = {
-  hello: { dev: 'string', fw: 'string', proto: 'uint', boot: 'uint', board: 'string', res_us: 'uint', hist: 'uint' },
+  hello: {
+    dev: 'string', fw: 'string', proto: 'uint', boot: 'uint', board: 'string', res_us: 'uint', hist: 'uint',
+    'race?': 'uint', 'net?': 'uint',
+  },
   cfg: { blocked_level: 'bit', pullup: 'bool', debounce_us: 'uint', min_lap_ms: 'uint', block_warn_ms: 'uint' },
   hb: { up: 'uint', st: 'state', sid: 'uint', laps: 'uint', beam: 'bit', raw: 'bit', warn: 'bool', diag: 'bool' },
   status: {
@@ -25,12 +28,20 @@ const SCHEMAS: Record<MessageType, Schema> = {
   warn: { code: 'string', 't?': 'uint', 'ms?': 'uint' },
   err: { code: 'string', 'from?': 'uint', 'oldest?': 'uint' },
   ack: { id: 'uint', cmd: 'string', ok: 'bool', 'err?': 'string' },
+  finish: { sid: 'uint', laps: 'uint', t: 'uint', us: 'uint', why: 'string' },
+  net: {
+    on: 'bool', wifi: 'string', ssid: 'string', ip: 'string', rssi: 'int', url: 'string', dev: 'string',
+    key_set: 'bool', pass_set: 'bool', tls_ca: 'bool', pending: 'uint', dropped: 'uint', ok: 'uint', fail: 'uint',
+    'since_ok_ms?': 'uint', err: 'string', poll_ms: 'uint', time: 'bool',
+  },
 };
 
 function checkKind(value: unknown, kind: FieldKind): boolean {
   switch (kind) {
     case 'uint':
       return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+    case 'int':
+      return typeof value === 'number' && Number.isSafeInteger(value);
     case 'string':
       return typeof value === 'string';
     case 'bool':

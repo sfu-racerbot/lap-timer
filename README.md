@@ -1,31 +1,50 @@
 # SFU Racerbot — Lap Timing System
 
-A low-cost laser-beam lap timer for testing the SFU Racerbot autonomous RC vehicle. A laser beam crosses the track onto a digital receiver, an **Arduino UNO R3** timestamps every beam break in hardware, and a **browser dashboard** shows live timing, lap history, diagnostics and CSV export. It runs fully offline over USB.
+A low-cost laser-beam lap timer for testing the SFU Racerbot autonomous RC vehicle. A laser beam crosses the track onto a digital receiver, a microcontroller timestamps every beam break in hardware, and a **browser dashboard** shows live timing, lap history, race standings, diagnostics and CSV export.
 
-> **Hardware status:** the firmware and dashboard have been tested in software only. No physical hardware validation has been done yet. The receiver's output polarity, supply voltages and laser rating are **unverified**. Work through [docs/HARDWARE_TESTING.md](docs/HARDWARE_TESTING.md) before relying on any measurement.
+Two timer boards are supported from one codebase:
 
-## Current platform: Arduino UNO R3 over USB serial
+* **ESP32** (new, v2): times laps on the board and sends them over **Wi-Fi** to a backend, so the dashboard can be hosted on the website (sfuracerbot.ca) and watched from anywhere. USB still works.
+* **Arduino UNO R3** (v1, unchanged): USB only, fully offline. It is kept as the fallback.
 
-The current implementation targets **only the Arduino UNO R3 (ATmega328P)**, connected to the laptop by a **USB cable**. The dashboard talks to it over USB serial through the browser's Web Serial API. There is no wireless link.
+> **Hardware status:** the firmware, backend and dashboard have been tested in software only. No ESP32 has been flashed yet. No physical hardware validation has been done yet. The receiver's output polarity, supply voltages and laser rating are **unverified**. Work through [docs/HARDWARE_TESTING.md](docs/HARDWARE_TESTING.md) before relying on any measurement.
 
-> **ESP board: not started.** A teammate is bringing an ESP board for possible wireless integration later. Nothing in this repository supports an ESP board yet: no PlatformIO environment, no Wi-Fi or Bluetooth transport, and no protocol changes. Discuss the design with the team before adding any. The serial protocol ([docs/SERIAL_PROTOCOL.md](docs/SERIAL_PROTOCOL.md)) and the dashboard's transport layer (`dashboard/src/transport/`) are the natural integration points.
+## Platforms and connections
+
+| | UNO R3 (fallback) | ESP32 (provisional target `esp32dev`) |
+|---|---|---|
+| Sensor input | D2 (INT0) | GPIO 27 (configurable) — **3.3 V logic** |
+| Timestamp resolution | 4 µs | 1 µs |
+| Dashboard over USB (Web Serial) | yes | yes |
+| Dashboard over the network | no | yes, via the backend ([docs/NETWORK_API.md](docs/NETWORK_API.md)) |
+| Race formats (laps / time limit) | finish decided by the dashboard | finish decided on the timer |
+| Settings storage | EEPROM | NVS flash |
+
+The ESP32 path is: timer → Wi-Fi → **backend** (stores results, relays commands) → dashboard in any browser. Production hosting on sfuracerbot.ca is **not configured yet**. [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) lists what's needed. Until then, run the reference backend in `backend/` on a laptop.
 
 ## Contents
 
 ```
 Racerbot-Lap-Timing/
-├── firmware/                 PlatformIO project (ATmega328P)
-│   ├── platformio.ini        envs: uno (build/upload), simavr (unit tests, cannot upload)
-│   ├── include/FirmwareConfig.h
-│   ├── lib/LapCore/src/      hardware-independent timing core + command parser
-│   ├── src/main.cpp          ISR, serial protocol, EEPROM settings
-│   └── test/                 Unity tests (run in the simavr emulator)
+├── firmware/                 PlatformIO project
+│   ├── platformio.ini        envs: uno, esp32dev (build/upload), simavr (unit tests)
+│   ├── include/              FirmwareConfig.h (UNO), Esp32Config.h, RootCA.example.h
+│   ├── lib/LapCore/src/      shared timing core, command parser, race finish (RaceCore)
+│   ├── lib/NetCore/src/      SHA-256/HMAC, event outbox, sync protocol (ESP32)
+│   ├── src/main.cpp          UNO: ISR, serial protocol, EEPROM settings
+│   ├── src/esp32/            ESP32: ISR, serial protocol, NVS, Wi-Fi + sync task
+│   └── test/                 Unity tests (simavr emulator; also compile for ESP32)
+├── backend/                  reference backend (Node, no runtime dependencies)
 ├── dashboard/                React + TypeScript + Vite + Tailwind
-│   ├── src/                  protocol, engine, transports, simulator, views
+│   ├── src/                  protocol, engine, transports (USB, network), race, simulator, views
 │   └── tests/                Vitest suites
 └── docs/
-    ├── WIRING.md             wiring + voltage setup
+    ├── WIRING.md             wiring + voltage setup (UNO and ESP32)
     ├── SERIAL_PROTOCOL.md    message reference
+    ├── NETWORK_API.md        device ↔ backend ↔ dashboard contract
+    ├── ESP32_SETUP.md        board identification, flashing, Wi-Fi provisioning
+    ├── RACE_FORMATS.md       race rules, single-beam limits, open questions
+    ├── DEPLOYMENT.md         sfuracerbot.ca hosting plan and outstanding requirements
     ├── HARDWARE_TESTING.md   physical validation checklist
     └── SYSTEM_ARCHITECTURE.md
 ```
@@ -91,7 +110,7 @@ All commands below are run from the repository root (the `Racerbot-Lap-Timing` f
 ```powershell
 cd dashboard
 npm install          # first time only (needs internet once; offline afterwards)
-npm test             # optional: confirm everything works (53 tests)
+npm test             # optional: confirm everything works (73 tests)
 npm run dev          # opens on http://localhost:5173
 ```
 
@@ -101,7 +120,7 @@ For a production build: `npm run build`, then `npm run preview` (http://localhos
 
 ### 2. Firmware
 
-You only need this if you're flashing the UNO. Building and testing never touch the board.
+You only need this if you're flashing a board. Building and testing never touch the board. For the ESP32 (build, flash, Wi-Fi provisioning), follow [docs/ESP32_SETUP.md](docs/ESP32_SETUP.md).
 
 ```powershell
 cd firmware
@@ -115,7 +134,11 @@ The COM port number differs between laptops, so check `pio device list` on yours
 
 ### 3. Connect
 
-Open the dashboard, click **Connect Arduino**, and pick the UNO's port. The UNO resets when the port opens, and after about 2 s the link pill shows **Connected**.
+Open the dashboard, click **Connect USB**, and pick the UNO's (or ESP32's) port. The UNO resets when the port opens, and after about 2 s the link pill shows **Connected**.
+
+### 4. Network timer (ESP32 only)
+
+See [backend/README.md](backend/README.md). Run the backend, provision the ESP32, then use **Settings → Network timer** and the **Network timer** button. You can try the whole path without hardware with `npm run sim:timer`.
 
 ## Configuring the sensor
 
@@ -131,7 +154,7 @@ Settings are stored in the Arduino's EEPROM, and they can only change while no s
 1. Enter a session name and driver/vehicle on the **Timing** view.
 2. Click **Start**. The session becomes **ARMED**.
 3. The first crossing starts the clock (**RUNNING**). Each later valid crossing completes a lap.
-4. The large timer is a **live browser estimate**. Each lap's official time is measured by the Arduino and shown under *Last lap · Arduino measured*, in the table and in the chart.
+4. The large timer is a **live browser estimate**. Each lap's official time is measured by the timer and shown under *Last lap · Arduino measured* (or *ESP32 measured*), in the table and in the chart.
 5. **Stop** ends the session and keeps the results. **Reset** asks for confirmation, then clears the board: you can keep the session in History or discard it.
 
 Rules enforced on the Arduino:
@@ -150,6 +173,10 @@ Click **Simulation** in the header. A hatched amber banner marks everything as s
 
 Simulated sessions carry a **SIM** badge, are labelled `SIMULATION` in CSV, and never count toward real personal bests.
 
+## Race heats
+
+Tick **Race heat** on the Timing view and set a race name plus a lap count and/or time limit. The heat finishes by itself on the deciding crossing. Heats with the same race name and format are ranked in **History** (winner ★, DNF for heats that didn't finish). One beam can't tell cars apart, so each heat is **one car on track**. Rules, limits and open questions: [docs/RACE_FORMATS.md](docs/RACE_FORMATS.md).
+
 ## Exporting results
 
 * On the Timing view, **Export CSV** exports the current session.
@@ -161,28 +188,38 @@ History is kept in this browser's local storage, on this laptop only, so export 
 
 ## Tests
 
-None of these commands upload anything to the Arduino.
+None of these commands upload anything to a board.
 
 ```powershell
-# Firmware build and unit tests (real AVR build run in the simavr emulator)
+# Firmware: both builds, unit tests in the simavr emulator, and an ESP32 compile of every test suite
 cd firmware
-pio run -e uno
+pio run -e uno -e esp32dev
 pio test -e simavr --without-uploading
+pio test -e esp32dev --without-uploading --without-testing
 
 # Dashboard
 cd ..\dashboard
 npm test
 npm run build
+
+# Backend (includes end-to-end tests: virtual ESP32 + backend + dashboard)
+cd ..\backend
+npm test
+npm run typecheck
 ```
 
-Last run on 2026-12-03 (Windows 11, Node 26.13.1, npm 11.20.0):
+Last run on 2026-12-17 (Windows 11, Node 26.13.1):
 
 | Check | Result |
 |---|---|
-| `pio run -e uno` | Success. RAM 1,049 B (51.2%), flash 13,364 B (41.4%) |
-| `pio test -e simavr --without-uploading` | 25/25 passed (`test_command_parser`, `test_lapcore`) |
-| `npm test` | 53/53 passed in 4 files |
-| `npm run build` | Success |
+| `pio run -e uno` | Success. RAM 1,049 B (51.2%), flash 13,364 B (41.4%), unchanged from v1 |
+| `pio run -e esp32dev` | Success. RAM 70,332 B (21.5%), flash 921,829 B (70.3% of the 1.25 MB app partition) |
+| `pio test -e simavr` | 52/52 passed: `test_lapcore` 19, `test_command_parser` 6, `test_racecore` 8, `test_netcore_crypto` 6, `test_netcore_outbox` 5, `test_netcore_protocol` 8 |
+| `pio test -e esp32dev --without-testing` | All 6 suites compile for ESP32 (not run: no board) |
+| dashboard `npm test` | 73/73 passed in 6 files |
+| dashboard `npm run build` | Success |
+| backend `npm test` / `typecheck` | 36/36 passed in 4 files / clean |
+| Live smoke test | `npm start` + `npm run sim:timer` over real HTTP: signed sync, remote start, 2-lap race finish, ranking of 2 heats |
 
 These are software results only. They don't show that the physical sensor, wiring or timing accuracy work.
 
@@ -193,7 +230,8 @@ These are software results only. They don't show that the physical sensor, wirin
 * **Clock accuracy.** The UNO's ceramic resonator can be off by up to about ±0.5% (about 50 ms on a 10 s lap). No calibration factor is implemented.
 * **Connecting resets the UNO.** Opening the serial port resets the board through DTR, so reconnecting mid-session marks the session *interrupted* (completed laps are kept). The optional 10 µF capacitor in WIRING.md avoids this.
 * **Limited resync.** The UNO keeps only the last 16 crossings, so after a long link drop, older missed laps can't be recovered.
-* **USB only, single beam.** There's no wireless link (see the ESP note above), and a single beam can't identify which vehicle crossed or why it is blocked.
+* **Single beam.** It can't identify which vehicle crossed or why the beam is blocked, so races run as one-car heats ([docs/RACE_FORMATS.md](docs/RACE_FORMATS.md)).
+* **Network timer not deployed.** No production host yet ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)). The ESP32 board model and flash size and the receiver's 3.3 V behaviour are unconfirmed. ESP32 Wi-Fi supports 2.4 GHz WPA2-Personal only (not eduroam).
 * **Browser limits.** Web Serial needs Chrome or Edge on desktop, served over `localhost` or HTTPS. Session history lives in that browser's local storage on that laptop only, so export CSVs to keep results.
 
 ## Remaining hardware validation tasks
@@ -209,13 +247,17 @@ None of these have been done yet. The full checklist with tables to fill in is [
 - [ ] §7 False positives from people, dust and motor/ESC noise, plus a 30-minute idle soak
 - [ ] §8 Timing accuracy against a reference clock and 240 fps video
 - [ ] §9 Connection reliability: long sessions, unplug/replug, sleep and power cycles
+- [ ] §10 ESP32: 3.3 V receiver compatibility, Wi-Fi provisioning, outage and reboot recovery, race finish (HARDWARE_TESTING.md §10)
 - [ ] Sign-off table filled in with the firmware version and dashboard commit tested
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| **Connect Arduino** is greyed out | Use Chrome or Edge, and open the page over `http://localhost`. |
+| **Connect USB** is greyed out | Use Chrome or Edge, and open the page over `http://localhost` or HTTPS. |
+| **Network timer** is greyed out | Set a timer id in Settings → Network timer. |
+| Network timer: "operator token" error | Paste the operator token in Settings → Network timer (viewing needs none unless `RB_VIEWER_TOKEN` is set). |
+| ESP32 not reaching the backend | Connect it over USB and open Diagnostics → Network link: check `wifi`, `err` and the URL (a LAN IP, not `localhost`). |
 | The port can't be opened | Close the PlatformIO serial monitor, Arduino IDE or any other dashboard tab. |
 | "No response from the device" | Check the firmware is uploaded (`pio run -e uno -t upload`) and the right port was chosen. Look at the Diagnostics log. |
 | Session marked *interrupted* after reconnecting | Expected: opening the port resets the UNO. Completed laps are kept. See WIRING.md for the optional 10 µF capacitor. |
@@ -229,4 +271,5 @@ None of these have been done yet. The full checklist with tables to fill in is [
 
 * [docs/SYSTEM_ARCHITECTURE.md](docs/SYSTEM_ARCHITECTURE.md): design and the timing-accuracy reasoning
 * [docs/SERIAL_PROTOCOL.md](docs/SERIAL_PROTOCOL.md): the full protocol
-* [docs/HARDWARE_TESTING.md](docs/HARDWARE_TESTING.md): validation checklist
+* [docs/HARDWARE_TESTING.md](docs/HARDWARE_TESTING.md): validation checklist (§10: ESP32)
+* [docs/NETWORK_API.md](docs/NETWORK_API.md), [docs/ESP32_SETUP.md](docs/ESP32_SETUP.md), [docs/RACE_FORMATS.md](docs/RACE_FORMATS.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)

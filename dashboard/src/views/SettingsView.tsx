@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { NetworkSettings } from '../components/NetPanel';
+import { sensorPinLabel } from '../components/RacePanels';
 import { Button, Field, inputClass, Panel } from '../components/ui';
 import type { DeviceConfig } from '../protocol/types';
 import { useController, useSnapshot } from '../store/useController';
@@ -16,6 +18,8 @@ export function SettingsView() {
   const connected = link.status === 'connected';
   const busy = link.deviceState === 'armed' || link.deviceState === 'running';
   const disabled = !connected || busy || !form || saving;
+  const pin = sensorPinLabel(link.device?.board);
+  const deviceName = link.device?.board?.startsWith('esp32') ? 'ESP32' : 'Arduino';
 
   const set = <K extends keyof DeviceConfig>(k: K, v: DeviceConfig[K]) => setForm((f) => (f ? { ...f, [k]: v } : f));
   const num = (k: 'debounce_us' | 'min_lap_ms' | 'block_warn_ms') => (e: React.ChangeEvent<HTMLInputElement>) =>
@@ -31,9 +35,9 @@ export function SettingsView() {
 
   return (
     <div className="grid max-w-5xl gap-4 lg:grid-cols-2">
-      <Panel title="Sensor configuration (stored on the Arduino)">
+      <Panel title={`Sensor configuration (stored on the ${deviceName})`}>
         {!form ? (
-          <p className="text-sm text-mute">Connect the Arduino or start simulation to load its configuration.</p>
+          <p className="text-sm text-mute">Connect the timer or start simulation to load its configuration.</p>
         ) : (
           <form
             className="grid gap-4"
@@ -44,7 +48,7 @@ export function SettingsView() {
               setSaving(false);
             }}
           >
-            <Field label="Beam blocked when D2 reads" hint="Unverified for the purchased receiver — confirm with the Diagnostics view.">
+            <Field label={`Beam blocked when ${pin} reads`} hint="Unverified for the purchased receiver — confirm with the Diagnostics view.">
               <div className="grid grid-cols-2 gap-2">
                 {([0, 1] as const).map((lvl) => (
                   <button
@@ -63,7 +67,7 @@ export function SettingsView() {
             </Field>
             <label className="flex items-center gap-3 text-sm">
               <input type="checkbox" checked={form.pullup} disabled={disabled} onChange={(e) => set('pullup', e.target.checked)} />
-              Internal pull-up on D2 (needed for open-collector outputs)
+              Internal pull-up on {pin} (needed for open-collector outputs)
             </label>
             <div className="grid grid-cols-2 gap-3">
               <Field label="Minimum lap (ms)" hint="100 – 600000">
@@ -103,9 +107,10 @@ export function SettingsView() {
           <li>
             <b className="text-text">Blocked warning</b> — the dashboard warns when the beam stays blocked this long.
           </li>
-          <li>Settings are saved to the Arduino's EEPROM and survive power cycles. They can only be changed while no session is armed or running.</li>
+          <li>Settings are saved on the timer (UNO: EEPROM, ESP32: flash) and survive power cycles. They can only be changed while no session is armed or running.</li>
         </ul>
       </Panel>
+      <NetworkSettings />
     </div>
   );
 }

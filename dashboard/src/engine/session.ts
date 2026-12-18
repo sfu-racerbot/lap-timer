@@ -1,9 +1,11 @@
 import type { DeviceConfig } from '../protocol/types';
+import type { Finish, RaceInfo } from '../race/race';
 
-export type DataSource = 'serial' | 'simulation';
+/** serial = USB (Web Serial), remote = network timer via the backend. */
+export type DataSource = 'serial' | 'simulation' | 'remote';
 export type SessionStatus = 'armed' | 'running' | 'stopped' | 'interrupted';
 
-/** A lap as measured by the Arduino. All times are device microseconds. */
+/** A lap as measured by the timer device. All times are device microseconds. */
 export interface Lap {
   lap: number;
   t: number; // crossing timestamp that completed the lap
@@ -26,6 +28,10 @@ export interface Session {
   laps: Lap[];
   rejected: number; // crossings rejected by the minimum lap interval
   notes: string[]; // resets, connection loss, history gaps
+  race?: RaceInfo; // set when the session is a heat of a race
+  finish?: Finish; // set when the heat reached its race format's finish
+  timerId?: string; // network timer id (remote sessions)
+  board?: string; // device board reported in hello
 }
 
 export function isActive(s: Session | null | undefined): s is Session {

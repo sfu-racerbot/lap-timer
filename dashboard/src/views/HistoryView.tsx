@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { LapChart } from '../components/LapChart';
 import { LapTable } from '../components/LapTable';
+import { RaceStandings } from '../components/RacePanels';
 import { Button, Modal, Panel, SourceBadge, Stat } from '../components/ui';
 import { downloadCsv } from '../download';
 import { formatLapTime } from '../engine/format';
@@ -23,6 +24,9 @@ export function HistoryView() {
         title="Sessions"
         right={
           <div className="flex gap-1">
+            <Button variant="ghost" className="!px-2 !py-1" onClick={() => void c.importServerHistory()} title="Copy sessions stored by the website backend into this browser">
+              Import from server
+            </Button>
             <Button variant="ghost" className="!px-2 !py-1" onClick={() => c.addExampleSession()}>+ Example</Button>
             <Button variant="ghost" className="!px-2 !py-1" onClick={() => downloadCsv(sessions)} disabled={!sessions.some((s) => s.laps.length)}>
               Export all
@@ -83,7 +87,11 @@ export function HistoryView() {
               <Stat label="Laps" value={stats.count} />
               <Stat label="Best" value={formatLapTime(stats.best?.us)} tone="green" />
               <Stat label="Average" value={formatLapTime(stats.averageUs)} />
-              <Stat label="Status" value={<span className="font-display text-xl uppercase">{selected.status}</span>} />
+              <Stat
+                label="Status"
+                value={<span className="font-display text-xl uppercase">{selected.finish ? 'finished' : selected.status}</span>}
+                sub={selected.finish ? `total ${formatLapTime(selected.finish.us)}` : undefined}
+              />
               <Stat label="Firmware" value={<span className="text-base">{selected.fw ?? '—'}</span>} sub={selected.driver || undefined} />
             </div>
             {selected.notes.length > 0 && (
@@ -92,6 +100,7 @@ export function HistoryView() {
               </ul>
             )}
           </Panel>
+          <RaceStandings history={history} selected={selected} />
           <Panel title="Lap times">
             <LapChart laps={selected.laps} />
           </Panel>

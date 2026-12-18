@@ -1,6 +1,8 @@
 // CommandParser unit tests. Run with: pio test -e simavr
 #include <Arduino.h>
+#ifdef __AVR__
 #include <avr/sleep.h>
+#endif
 #include <unity.h>
 
 #include "CommandParser.h"
@@ -85,11 +87,13 @@ void setup() {
   RUN_TEST(test_key_not_confused_with_value);
   RUN_TEST(test_missing_key_and_small_buffer);
   UNITY_END();
+#ifdef __AVR__
   // Sleeping with interrupts disabled makes simavr exit cleanly.
   Serial.flush();
   cli();
   sleep_enable();
   sleep_cpu();
+#endif
 }
 
 void loop() {}

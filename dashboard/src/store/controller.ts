@@ -3,6 +3,8 @@
 
 import { TimingEngine, type LinkInfo, type LogEntry } from '../engine/engine';
 import { isActive, newDeviceSid, newSessionId, type Session } from '../engine/session';
+import type { RaceInfo } from '../race/race';
+import { fetchJson, listTimers, RemoteTransport, type TimerSummary } from '../transport/remote';
 import { encodeCommand } from '../protocol/parse';
 import type { AckMsg, Command, DeviceConfig } from '../protocol/types';
 import { generateExampleSession } from '../sim/exampleSession';
@@ -11,6 +13,16 @@ import { SimTransport } from '../transport/simTransport';
 import type { Transport } from '../transport/types';
 import { WebSerialTransport } from '../transport/webSerial';
 import { loadPrefs, loadSessions, savePrefs, saveSessions, type Prefs } from './storage';
+
+const TOKEN_KEY = 'racerbot.remoteToken';
+
+function loadToken(): string {
+  try {
+    return (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(TOKEN_KEY)) || '';
+  } catch {
+    return '';
+  }
+}
 
 export const ACK_TIMEOUT_MS = 2500;
 
@@ -37,6 +49,16 @@ export interface Snapshot {
   prefs: Prefs;
   toasts: readonly Toast[];
   sim: SimState | null;
+  remote: RemoteState;
+}
+
+export interface RemoteState {
+  /** Access token for the local reference backend (kept for this tab only). */
+  hasToken: boolean;
+  timers: TimerSummary[] | null;
+  timersError: string | null;
+  stream: 'connecting' | 'open' | 'retrying' | null;
+  streamDetail: string;
 }
 
 interface Pending {
@@ -61,6 +83,18 @@ export class AppController {
   private version = 0;
   private emitQueued = false;
   private tickTimer: ReturnType<typeof setInterval>;
+  private remoteToken = loadToken();
+  private remote: RemoteState = {
+    hasToken: false,
+    timers: null,
+    timersError: null,
+    stream: null,
+    streamDetail: '',
+  };
+  private adopting: number | null = null;
+  private adoptFailed = new Set<number>();
+  /** Injectable for tests. */
+  fetchImpl: typeof fetch = (...a: Parameters<typeof fetch>) => fetch(...a);
 
   constructor() {
     this.history = loadSessions();
@@ -79,7 +113,10 @@ export class AppController {
       active.notes.push(`${new Date().toLocaleTimeString()} — Dashboard reloaded while the session was active.`);
       this.engine.session = active;
     }
-    this.engine.subscribe(() => this.queueEmit());
+    this.engine.subscribe(() => {
+      this.maybeAdoptRemoteSession();
+      this.queueEmit();
+    });
     this.tickTimer = setInterval(() => this.engine.tick(), 500);
     this.rebuild();
   }
@@ -112,6 +149,7 @@ export class AppController {
             booting: this.sim.device.booting,
           }
         : null,
+      remote: { ...this.remote, hasToken: !!this.remoteToken },
     };
   }
 
@@ -191,7 +229,7 @@ export class AppController {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`No reply from the device to "${cmd.cmd}"`));
-      }, ACK_TIMEOUT_MS);
+      }, t.ackTimeoutMs ?? ACK_TIMEOUT_MS);
       this.pending.set(id, { resolve, reject, timer });
       t.write(line).catch((err: unknown) => {
         clearTimeout(timer);
@@ -251,9 +289,9 @@ export class AppController {
     await this.openTransport(t);
   }
 
-  async startSimulation(): Promise<void> {
+  async startSimulation(board: 'uno' | 'esp32' = 'esp32'): Promise<void> {
     await this.disconnect();
-    const device = new VirtualDevice(realClock);
+    const device = new VirtualDevice(realClock, { board });
     const transport = new SimTransport(device);
     const timer = setInterval(() => {
       device.step();
@@ -278,6 +316,11 @@ export class AppController {
         },
       });
     } catch (err) {
+      if (t.kind === 'remote') {
+        this.engine.detach(`could not reach the server (${(err as Error).message})`, true);
+        this.toast('error', `Could not connect to the timer: ${(err as Error).message}`);
+        return;
+      }
       this.engine.detach(`could not open port (${(err as Error).message})`, true);
       this.toast('error', 'Could not open the serial port. Close the PlatformIO/Arduino serial monitor and try again.');
       return;
@@ -300,7 +343,12 @@ export class AppController {
       setTimeout(() => {
         if (this.transport === t && !helloSeen()) {
           this.engine.addLog('sys', 'link', 'No hello from device after 7 s', true);
-          this.toast('error', 'No response from the device. Check the firmware is uploaded and the correct port was chosen.');
+          this.toast(
+            'error',
+            t.kind === 'remote'
+              ? 'The timer is not reporting to the server. Check it is powered and connected to Wi-Fi (Diagnostics over USB: net_status).'
+              : 'No response from the device. Check the firmware is uploaded and the correct port was chosen.',
+          );
         }
       }, 7000),
     );
@@ -321,6 +369,7 @@ export class AppController {
       clearInterval(this.sim.timer);
       this.sim = null;
     }
+    this.remote.stream = null;
     this.engine.detach('closed by user');
     this.queueEmit();
   }
@@ -339,6 +388,7 @@ export class AppController {
     }
     const prev = this.engine.session;
     const n = this.history.length + 1;
+    const race = this.raceInfo();
     const session: Session = {
       id: newSessionId(),
       sid: newDeviceSid(),
@@ -354,9 +404,23 @@ export class AppController {
       laps: [],
       rejected: 0,
       notes: [],
+      ...(race ? { race } : {}),
+      ...(this.transport?.kind === 'remote' ? { timerId: this.prefs.timerId } : {}),
+      board: link.device.board,
     };
     this.engine.setSession(session);
-    const ack = await this.command({ cmd: 'start', sid: session.sid }, 'Start failed');
+    this.transport?.setSessionMeta?.({ name: session.name, driver: session.driver, ...(race ? { race } : {}) });
+    this.engine.awaitingStart = session.sid;
+    const ack = await this.command(
+      {
+        cmd: 'start',
+        sid: session.sid,
+        ...(race && race.laps ? { race_laps: race.laps } : {}),
+        ...(race && race.timeLimitMs ? { race_ms: race.timeLimitMs } : {}),
+      },
+      'Start failed',
+    );
+    if (this.engine.awaitingStart === session.sid) this.engine.awaitingStart = null;
     if (!ack) {
       this.engine.setSession(prev);
       return;
@@ -412,8 +476,152 @@ export class AppController {
     if (this.connected) await this.command({ cmd: 'diag', on }, 'Diagnostics mode');
   }
 
+  /** ESP32 over USB only: Wi-Fi and backend link status (net_* is refused remotely). */
+  async requestNetStatus(): Promise<void> {
+    if (this.connected && this.transport?.kind === 'serial') await this.command({ cmd: 'net_status' }, 'Network status');
+  }
+
   async clearCounters(): Promise<void> {
     await this.command({ cmd: 'clear_counters' }, 'Clear counters');
+  }
+
+  /** Race format for the next session, or undefined for an open session. */
+  raceInfo(): RaceInfo | undefined {
+    const p = this.prefs;
+    if (!p.raceMode) return undefined;
+    const laps = Math.max(0, Math.floor(p.raceLaps));
+    const timeLimitMs = Math.max(0, Math.floor(p.raceTimeLimitS)) * 1000;
+    if (!laps && !timeLimitMs) return undefined;
+    return { name: p.raceName.trim() || 'Race', laps, timeLimitMs };
+  }
+
+  // ------------------------------------------------------------ network timer
+
+  setRemoteToken(token: string): void {
+    this.remoteToken = token.trim();
+    try {
+      if (this.remoteToken) sessionStorage.setItem(TOKEN_KEY, this.remoteToken);
+      else sessionStorage.removeItem(TOKEN_KEY);
+    } catch {
+      /* storage unavailable: keep in memory */
+    }
+    this.queueEmit();
+  }
+
+  async refreshTimers(): Promise<void> {
+    try {
+      this.remote.timers = await listTimers(this.prefs.apiBase, this.remoteToken || undefined, this.fetchImpl);
+      this.remote.timersError = null;
+    } catch (err) {
+      this.remote.timers = null;
+      this.remote.timersError = (err as Error).message;
+    }
+    this.queueEmit();
+  }
+
+  async connectRemote(timerId = this.prefs.timerId): Promise<void> {
+    const id = timerId.trim();
+    if (!id) {
+      this.toast('error', 'Enter the timer id (Settings → Network timer).');
+      return;
+    }
+    if (id !== this.prefs.timerId) this.setPrefs({ timerId: id });
+    await this.disconnect();
+    this.adoptFailed.clear();
+    const t = new RemoteTransport({
+      apiBase: this.prefs.apiBase,
+      timerId: id,
+      token: this.remoteToken || undefined,
+      fetch: this.fetchImpl,
+      onLinkChange: (state, detail) => {
+        this.remote.stream = state;
+        this.remote.streamDetail = detail ?? '';
+        if (state === 'retrying') this.engine.addLog('sys', 'link', `Server stream lost; ${detail ?? 'reconnecting'}`, true);
+        this.queueEmit();
+      },
+    });
+    await this.openTransport(t);
+    if (this.transport === t) void this.importServerHistory();
+  }
+
+  /** Imports sessions stored by the backend for the connected timer. */
+  async importServerHistory(): Promise<number> {
+    const timerId = this.prefs.timerId;
+    if (!timerId) return 0;
+    let sessions: Session[];
+    try {
+      sessions = await fetchJson<Session[]>(
+        `${this.prefs.apiBase.replace(/\/+$/, '')}/timers/${encodeURIComponent(timerId)}/sessions`,
+        this.remoteToken || undefined,
+        this.fetchImpl,
+      );
+    } catch (err) {
+      this.toast('error', `Could not load server history: ${(err as Error).message}`);
+      return 0;
+    }
+    let changed = 0;
+    for (const srv of sessions) {
+      const local = this.history.find((h) => h.id === srv.id || (h.source === 'remote' && h.timerId === timerId && h.sid === srv.sid));
+      if (!local) {
+        this.history.push({ ...srv, source: 'remote', notes: [...(srv.notes ?? [])] });
+        changed++;
+        continue;
+      }
+      if (local === this.engine.session && isActive(local)) continue; // live: the stream is authoritative
+      // Merge laps the server has that this browser missed (device-measured, deduplicated by lap number).
+      let added = false;
+      for (const l of srv.laps) {
+        if (!local.laps.some((x) => x.lap === l.lap)) {
+          local.laps.push(l);
+          added = true;
+        }
+      }
+      if (added) local.laps.sort((a, b) => a.lap - b.lap);
+      if (srv.finish && !local.finish) local.finish = srv.finish;
+      const serverDone = srv.status === 'stopped' || srv.status === 'interrupted';
+      if (serverDone && isActive(local)) {
+        local.status = srv.status;
+        local.endedAt = srv.endedAt;
+      }
+      if (added) changed++;
+    }
+    if (changed) this.save();
+    return changed;
+  }
+
+  /**
+   * Spectating: when the network timer is running a session this browser did
+   * not start, load it from the server so its laps are shown live.
+   */
+  private maybeAdoptRemoteSession(): void {
+    if (this.transport?.kind !== 'remote') return;
+    const link = this.engine.link;
+    const sid = link.deviceSid;
+    if (!sid || (link.deviceState !== 'armed' && link.deviceState !== 'running')) return;
+    const cur = this.engine.session;
+    if (cur && cur.sid === sid) return;
+    if (isActive(cur) || this.adopting === sid || this.adoptFailed.has(sid)) return;
+    this.adopting = sid;
+    const timerId = this.prefs.timerId;
+    void fetchJson<Session>(
+      `${this.prefs.apiBase.replace(/\/+$/, '')}/timers/${encodeURIComponent(timerId)}/sessions/${sid}`,
+      this.remoteToken || undefined,
+      this.fetchImpl,
+    )
+      .then((srv) => {
+        if (this.engine.link.deviceSid !== sid || isActive(this.engine.session)) return;
+        const existing = this.history.find((h) => h.source === 'remote' && h.timerId === timerId && h.sid === sid);
+        const s: Session = existing ?? { ...srv, source: 'remote', notes: [...(srv.notes ?? [])] };
+        s.notes.push(`${new Date().toLocaleTimeString()} — Watching a session started elsewhere.`);
+        if (!existing) this.history.push(s);
+        this.engine.setSession(s);
+        this.persistSession(s);
+        this.toast('info', `Watching "${s.name}" on timer ${timerId}.`);
+      })
+      .catch(() => this.adoptFailed.add(sid))
+      .finally(() => {
+        this.adopting = null;
+      });
   }
 
   // ------------------------------------------------------------ simulation controls

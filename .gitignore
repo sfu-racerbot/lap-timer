@@ -46,3 +46,8 @@ npm-debug.log*
 *.temp
 tmp/
 temp/
+
+# Lap timer deployment secrets and runtime data (see docs/DEPLOYMENT.md)
+backend/devices.json
+backend/data/
+firmware/include/RootCA.h

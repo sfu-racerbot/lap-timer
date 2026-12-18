@@ -1,4 +1,5 @@
-// Simulated lap timer: emulates firmware/src/main.cpp on top of the LapCore
+// Simulated lap timer: emulates firmware/src/main.cpp (or, with
+// board: 'esp32', firmware/src/esp32/main_esp32.cpp) on top of the LapCore
 // port. It speaks the same newline-delimited JSON protocol, so the dashboard
 // processes its output through the identical parser and engine.
 //
@@ -80,7 +81,16 @@ export class VirtualDevice {
 
   constructor(
     private readonly clock: SimClock = realClock,
-    private readonly opts: { startNearRollover?: boolean; random?: () => number } = {},
+    private readonly opts: {
+      startNearRollover?: boolean;
+      random?: () => number;
+      /** 'esp32' adds the ESP32 firmware's race support (race_laps/race_ms in
+       * start, finish events) and reports board "esp32". Default: UNO. */
+      board?: 'uno' | 'esp32';
+      /** Boot counter source. Real firmware persists it (EEPROM/NVS) so every
+       * boot gets a new id; a long-running simulator must do the same. */
+      nextBoot?: () => number;
+    } = {},
   ) {
     this.powerOn();
   }
@@ -92,7 +102,7 @@ export class VirtualDevice {
   // ------------------------------------------------------------- lifecycle
 
   private powerOn(): void {
-    this.boot = ++bootCounter;
+    this.boot = this.opts.nextBoot ? this.opts.nextBoot() : ++bootCounter;
     this.seq = 0;
     this.diag = false;
     this.overflowCount = 0;
@@ -110,9 +120,16 @@ export class VirtualDevice {
     this.applyConfig();
     this.lastHbMs = this.bootingUntilMs;
     this.sentHello = false;
+    this.race = null;
   }
 
   private sentHello = false;
+  // ESP32 race completion (mirrors lib/LapCore/src/RaceCore.cpp)
+  private race: { laps: number; limitUs: number; startT: number | null; done: boolean } | null = null;
+
+  get isEsp32(): boolean {
+    return this.opts.board === 'esp32';
+  }
 
   /** Simulates a reset (watchdog, brown-out, DTR auto-reset). */
   resetDevice(): void {
@@ -256,11 +273,23 @@ export class VirtualDevice {
         this.emit('beam', { b: ev.blocked ? 1 : 0, t: ev.t });
         break;
       case 'first':
+        if (this.race) this.race.startT = ev.t;
         this.emit('first', { sid, t: ev.t });
         break;
-      case 'lap':
+      case 'lap': {
         this.emit('lap', { sid, lap: ev.lap, t: ev.t, us: ev.us });
+        const r = this.race;
+        if (r && !r.done && r.startT !== null) {
+          const total = ev.t - r.startT;
+          const why = r.laps > 0 && ev.lap >= r.laps ? 'laps' : r.limitUs > 0 && total >= r.limitUs ? 'time' : null;
+          if (why) {
+            r.done = true;
+            this.emit('finish', { sid, laps: ev.lap, t: ev.t, us: total, why });
+            this.core.stop();
+          }
+        }
         break;
+      }
       case 'reject':
         this.emit('reject', { sid, lap: ev.lap, t: ev.t, us: ev.us, why: 'min_lap' });
         break;
@@ -291,12 +320,13 @@ export class VirtualDevice {
   private sendHello(): void {
     this.emit('hello', {
       dev: 'sfu-racerbot-laptimer-sim',
-      fw: '1.0.0-sim',
+      fw: this.isEsp32 ? '2.0.0-esp32-sim' : '1.0.0-sim',
       proto: 1,
       boot: this.boot,
-      board: 'simulated',
-      res_us: 4,
+      board: this.isEsp32 ? 'esp32-simulated' : 'simulated',
+      res_us: this.isEsp32 ? 1 : 4,
       hist: HISTORY,
+      ...(this.isEsp32 ? { race: 1, net: 1 } : {}),
     });
   }
 
@@ -400,9 +430,15 @@ export class VirtualDevice {
         break;
       case 'start': {
         const sid = uint('sid');
-        if (!sid) this.ack(id, cmd, false, 'bad_value');
+        const raceLaps = this.isEsp32 ? (uint('race_laps') ?? 0) : 0;
+        const raceMs = this.isEsp32 ? (uint('race_ms') ?? 0) : 0;
+        if (!sid || raceLaps > 10000 || raceMs > 86_400_000) this.ack(id, cmd, false, 'bad_value');
         else if (!this.core.start(sid)) this.ack(id, cmd, false, 'busy');
-        else this.ack(id, cmd, true);
+        else {
+          this.race =
+            raceLaps || raceMs ? { laps: raceLaps, limitUs: raceMs * 1000, startT: null, done: false } : null;
+          this.ack(id, cmd, true);
+        }
         break;
       }
       case 'stop': {
@@ -412,6 +448,7 @@ export class VirtualDevice {
       }
       case 'reset':
         this.core.reset();
+        this.race = null;
         this.ack(id, cmd, true);
         break;
       case 'get_config':

@@ -12,8 +12,10 @@ import type {
   DeviceMessage,
   DeviceState,
   HelloMsg,
+  NetMsg,
   StatusMsg,
 } from '../protocol/types';
+import { detectFinish, describeFormat } from '../race/race';
 import { ClockSync } from './clock';
 import { isActive, type DataSource, type Lap, type Session } from './session';
 
@@ -38,6 +40,7 @@ export interface LinkInfo {
   counters: StatusMsg | null;
   countersAtMs: number | null;
   lastUp: number | null;
+  net: NetMsg | null; // ESP32 Wi-Fi/backend status (net_status reply)
   rx: { lines: number; parseErrors: number; duplicates: number; gaps: number; overflow: number };
 }
 
@@ -81,6 +84,7 @@ function emptyLink(): LinkInfo {
     counters: null,
     countersAtMs: null,
     lastUp: null,
+    net: null,
     rx: { lines: 0, parseErrors: 0, duplicates: 0, gaps: 0, overflow: 0 },
   };
 }
@@ -91,6 +95,12 @@ export class TimingEngine {
   log: LogEntry[] = [];
   errors: LogEntry[] = [];
   readonly clock = new ClockSync();
+  /**
+   * sid of a start command that has been sent but not yet acknowledged. Over
+   * a network link, status messages produced before the device received the
+   * command still show the old state; they must not interrupt the new session.
+   */
+  awaitingStart: number | null = null;
 
   private lineBuffer = new LineBuffer();
   private lastSeq: number | null = null;
@@ -315,6 +325,17 @@ export class TimingEngine {
         }
         this.addLog('sys', 'device-error', `Device error: ${msg.code}`, true);
         break;
+      case 'finish':
+        if (this.session && this.session.sid === msg.sid && this.session.status !== 'interrupted') {
+          this.session.finish = { laps: msg.laps, us: msg.us, t: msg.t, why: msg.why === 'time' ? 'time' : 'laps' };
+          this.note(`Heat finished on the device after ${msg.laps} laps (${(msg.us / 1e6).toFixed(3)} s).`);
+          this.addLog('sys', 'finish', `Heat finished: ${msg.laps} laps, ${(msg.us / 1e6).toFixed(3)} s (${msg.why})`);
+          this.sessionChanged();
+        }
+        break;
+      case 'net':
+        this.link.net = msg;
+        break;
       case 'ack':
         if (!msg.ok) this.addLog('sys', 'nack', `Command ${msg.cmd} rejected: ${msg.err ?? 'unknown'}`, true);
         this.hooks.onAck?.(msg);
@@ -339,7 +360,24 @@ export class TimingEngine {
     if (s.status === 'armed') s.status = 'running';
     if (replay) this.addLog('sys', 'sync', `Recovered lap ${lap.lap} from device history`);
     if (lap.lap > expected) this.requestSync(true);
+    this.checkLocalFinish(s);
     this.sessionChanged();
+  }
+
+  /**
+   * Race completion for boards that do not decide it themselves (the UNO):
+   * the finish is computed from the device-measured laps, and the dashboard
+   * then stops the session. Only the stop is delayed by the link; the
+   * finishing time is still the device's crossing timestamp.
+   */
+  private checkLocalFinish(s: Session): void {
+    if (!s.race || s.finish || this.link.device?.race === 1) return;
+    const finish = detectFinish(s.race, s.laps);
+    if (!finish) return;
+    s.finish = finish;
+    this.note(`Heat finished (${describeFormat(s.race)}) after ${finish.laps} laps; stop sent by the dashboard.`);
+    this.addLog('sys', 'finish', `Heat finished: ${finish.laps} laps, ${(finish.us / 1e6).toFixed(3)} s`);
+    if (isActive(s) && this.link.status === 'connected') this.hooks.send({ cmd: 'stop' });
   }
 
   // ---------------------------------------------------------------- reconciliation
@@ -362,6 +400,7 @@ export class TimingEngine {
   private reconcile(st: DeviceState, sid: number, laps: number): void {
     const s = this.session;
     if (!isActive(s)) return;
+    if (this.awaitingStart === s.sid && sid !== s.sid) return;
     if (st === 'idle' || sid !== s.sid) {
       this.interrupt('The Arduino is no longer timing this session. Completed laps are kept.');
       return;

@@ -125,7 +125,14 @@ export function Toasts() {
   );
 }
 
-export function SourceBadge({ source }: { source: 'serial' | 'simulation' }) {
+export function SourceBadge({ source }: { source: 'serial' | 'simulation' | 'remote' }) {
+  if (source === 'remote') {
+    return (
+      <span className="rounded border border-line px-1.5 py-0.5 font-display text-[0.7rem] font-semibold uppercase tracking-wider text-soft">
+        Network
+      </span>
+    );
+  }
   return source === 'simulation' ? (
     <span className="rounded bg-amber px-1.5 py-0.5 font-display text-[0.7rem] font-bold uppercase tracking-wider text-ink">Sim</span>
   ) : (

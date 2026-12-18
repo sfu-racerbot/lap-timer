@@ -21,6 +21,10 @@ export interface HelloMsg extends Base {
   board: string;
   res_us: number;
   hist: number;
+  /** 1 when the device decides race completion itself (ESP32 firmware). */
+  race?: number;
+  /** 1 when the device supports the net_* commands (ESP32 firmware). */
+  net?: number;
 }
 
 export interface DeviceConfig {
@@ -119,6 +123,39 @@ export interface WarnMsg extends Base {
   ms?: number;
 }
 
+/** ESP32: a heat reached its race format's finish (docs/RACE_FORMATS.md). */
+export interface FinishMsg extends Base {
+  type: 'finish';
+  sid: number;
+  laps: number;
+  t: number;
+  us: number; // finishing crossing minus start crossing
+  why: string; // 'laps' | 'time'
+}
+
+/** ESP32: Wi-Fi/backend link status, in reply to net_status / net_config. */
+export interface NetMsg extends Base {
+  type: 'net';
+  on: boolean;
+  wifi: string;
+  ssid: string;
+  ip: string;
+  rssi: number;
+  url: string;
+  dev: string;
+  key_set: boolean;
+  pass_set: boolean;
+  tls_ca: boolean;
+  pending: number;
+  dropped: number;
+  ok: number;
+  fail: number;
+  since_ok_ms?: number;
+  err: string;
+  poll_ms: number;
+  time: boolean;
+}
+
 export interface ErrMsg extends Base {
   type: 'err';
   code: string;
@@ -147,7 +184,9 @@ export type DeviceMessage =
   | NoiseMsg
   | WarnMsg
   | ErrMsg
-  | AckMsg;
+  | AckMsg
+  | FinishMsg
+  | NetMsg;
 
 export type MessageType = DeviceMessage['type'];
 
@@ -156,13 +195,14 @@ export type Command =
   | { cmd: 'hello' }
   | { cmd: 'ping' }
   | { cmd: 'status' }
-  | { cmd: 'start'; sid: number }
+  | { cmd: 'start'; sid: number; race_laps?: number; race_ms?: number }
   | { cmd: 'stop' }
   | { cmd: 'reset' }
   | { cmd: 'get_config' }
   | ({ cmd: 'set_config' } & Partial<DeviceConfig>)
   | { cmd: 'diag'; on: boolean }
   | { cmd: 'clear_counters' }
-  | { cmd: 'sync'; sid: number; from: number };
+  | { cmd: 'sync'; sid: number; from: number }
+  | { cmd: 'net_status' };
 
 export type CommandName = Command['cmd'];

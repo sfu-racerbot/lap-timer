@@ -5,7 +5,21 @@ Laser emitter ──beam──▶ Receiver ──DOUT──▶ UNO R3 (D2/INT0) 
                                                                                  └─▶ localStorage (sessions)
 ```
 
-The system runs fully offline. There's no backend, cloud service or single-board computer. The dashboard is a static site served from the laptop (`npm run dev` or `npm run preview`), and it talks to the Arduino directly through the Web Serial API in Chrome or Edge.
+With the **UNO** the system runs fully offline. The dashboard is a static site served from the laptop (`npm run dev` or `npm run preview`), and it talks to the Arduino directly through the Web Serial API in Chrome or Edge.
+
+The **ESP32** (v2) adds a network path. The UNO path above still works with either board:
+
+```
+Receiver ──DOUT──▶ ESP32 (GPIO 27 ISR, core 1: timing) ──Wi-Fi, HMAC-signed HTTPS──▶ backend ──SSE──▶ dashboard (any browser)
+                         core 0: net task, NVS outbox                     (stores results,     sfuracerbot.ca (planned)
+                         USB serial: same protocol as the UNO               relays commands)
+```
+
+* The same `LapCore` timing code runs on both boards. On the ESP32 the edge ISR lives in IRAM and timestamps with the 1 µs `esp_timer`. The timing loop runs on core 1 and the Wi-Fi/HTTP task on core 0. They share data only through a mutex-protected outbox and a command queue, so network stalls can't delay or alter a timestamp.
+* Events carry a permanent identity (boot counter, event id) and are acknowledged only after the backend has stored them, which gives exactly-once delivery over lost responses, outages and reboots.
+* The dashboard's `RemoteTransport` turns the backend's SSE stream back into serial-protocol lines, so the same parser, engine, views and tests serve USB, network and simulation.
+
+Details: [NETWORK_API.md](NETWORK_API.md), [ESP32_SETUP.md](ESP32_SETUP.md), [RACE_FORMATS.md](RACE_FORMATS.md), [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Firmware (`firmware/`)
 

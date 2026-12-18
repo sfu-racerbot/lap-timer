@@ -51,6 +51,21 @@ To let the dashboard reconnect mid-session and recover missed laps:
 
 This is optional, and the system works without it.
 
+## Receiver → ESP32 (provisional, Shaunak to confirm)
+
+> The ESP32's GPIO pins are **3.3 V only and not 5 V tolerant.** A receiver powered from 5 V can drive DOUT to 5 V and damage the ESP32.
+
+| Receiver pin | ESP32 pin | Notes |
+|---|---|---|
+| VCC | **3V3** | The stated receiver range (2.5–5.0 V) includes 3.3 V. Powering it from 3V3 keeps DOUT within the ESP32's limits. Verify detection at 3.3 V (HARDWARE_TESTING §10.1). |
+| GND | **GND** | |
+| DOUT | **GPIO 27** | Provisional default, configurable at build time (`-DSENSOR_PIN`, see ESP32_SETUP.md). Internal pull-up on by default. Avoid GPIO 0, 2, 5, 12, 15 (boot strapping) and 6–11 (flash). |
+
+* If the receiver must run at 5 V, put a level shifter or a resistor divider (e.g. 10 kΩ / 20 kΩ) between DOUT and GPIO 27, and re-check the timing in HARDWARE_TESTING §8, because a divider slows the edges slightly.
+* The same notes on short or twisted wiring and the 100 nF decoupling capacitor apply.
+* Power the ESP32 from USB-C (laptop, or a USB power bank at the track). Wi-Fi transmit bursts draw several hundred mA, so use a decent cable and supply.
+* The laser emitter wiring doesn't change.
+
 ## Laptop side
 
 * Use a known-good USB data cable. Charge-only cables aren't detected.

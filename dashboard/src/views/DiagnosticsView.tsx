@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { SimPanel } from '../components/SimPanel';
 import { Button, Panel } from '../components/ui';
+import { NetPanel } from '../components/NetPanel';
+import { sensorPinLabel } from '../components/RacePanels';
 import { formatDuration } from '../engine/format';
 import { useController, useFrameClock, useSnapshot } from '../store/useController';
 
@@ -48,9 +50,11 @@ export function DiagnosticsView() {
           </div>
         )}
 
+        {link.device?.net === 1 && <NetPanel />}
+
         <Panel title="Sensor" right={<span className="text-xs text-mute">{connected ? 'diagnostic stream 5 Hz' : 'not connected'}</span>}>
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-            <Big label="Raw pin D2" value={link.raw ?? '—'} sub={link.raw === null ? undefined : link.raw ? 'HIGH' : 'LOW'} />
+            <Big label={`Raw pin ${sensorPinLabel(link.device?.board)}`} value={link.raw ?? '—'} sub={link.raw === null ? undefined : link.raw ? 'HIGH' : 'LOW'} />
             <Big
               label="Beam state"
               value={link.beam === null ? '—' : link.beam ? 'BLOCKED' : 'CLEAR'}

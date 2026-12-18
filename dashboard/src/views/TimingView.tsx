@@ -6,6 +6,7 @@ import { Button, Field, inputClass, Modal, Panel, Stat } from '../components/ui'
 import { downloadCsv } from '../download';
 import { formatDelta, formatDuration, formatLapTime } from '../engine/format';
 import { isActive } from '../engine/session';
+import { describeFormat } from '../race/race';
 import { computeStats, driverBestUs } from '../engine/stats';
 import { useController, useFrameClock, useSnapshot } from '../store/useController';
 
@@ -37,6 +38,9 @@ export function TimingView() {
   const deviceBusy = link.deviceState === 'armed' || link.deviceState === 'running';
   const canStart = connected && !!link.device && !deviceBusy && !isActive(session);
   const canStop = isActive(session);
+  const active = isActive(session);
+  const race = session?.race ?? (active ? undefined : c.raceInfo());
+  const measuredBy = link.device?.board?.startsWith('esp32') ? 'ESP32' : 'Arduino';
 
   const heroLabel = !session
     ? 'No session'
@@ -45,7 +49,9 @@ export function TimingView() {
       : session.status === 'running'
         ? `Lap ${stats.count + 1} in progress`
         : session.status === 'stopped'
-          ? 'Session stopped'
+          ? session.finish
+            ? `Finished — ${session.finish.laps} laps${session.finish.why === 'time' ? ' (time limit)' : ''}`
+            : 'Session stopped'
           : 'Session interrupted';
 
   return (
@@ -77,15 +83,19 @@ export function TimingView() {
                   </span>
                 ) : stats.last ? (
                   <span className="rounded border border-green/40 px-2 py-0.5 font-display font-semibold tracking-wider text-green uppercase">
-                    Last lap · Arduino measured
+                    Last lap · {measuredBy} measured
                   </span>
                 ) : null}
-                {running && <span className="text-mute">Official times appear when the Arduino reports each crossing.</span>}
+                {running && <span className="text-mute">Official times appear when the {measuredBy} reports each crossing.</span>}
               </div>
             </div>
 
             <div className="grid grid-cols-2 content-center gap-x-6 gap-y-5 border-line md:border-l md:pl-6">
-              <Stat label="Laps" value={stats.count} />
+              <Stat
+                label="Laps"
+                value={race?.laps ? `${stats.count} / ${race.laps}` : stats.count}
+                sub={race ? describeFormat(race) : undefined}
+              />
               <Stat label="Elapsed" value={formatDuration(elapsedUs)} sub={running ? 'estimated' : undefined} />
               <Stat
                 label="Last lap"
@@ -133,12 +143,36 @@ export function TimingView() {
             <Field label="Driver / vehicle">
               <input className={inputClass} value={prefs.driver} placeholder="e.g. Racerbot v2 autonomy stack" onChange={(e) => c.setPrefs({ driver: e.target.value })} disabled={isActive(session)} />
             </Field>
+            <label className="flex items-center gap-3 pt-1 text-sm">
+              <input type="checkbox" checked={prefs.raceMode} disabled={active} onChange={(e) => c.setPrefs({ raceMode: e.target.checked })} />
+              Race heat (finish automatically)
+            </label>
+            {prefs.raceMode && (
+              <div className="grid grid-cols-3 gap-2">
+                <div className="col-span-3">
+                  <Field label="Race name" hint="Heats with the same name and format are ranked together.">
+                    <input className={inputClass} value={prefs.raceName} placeholder="e.g. Final" disabled={active} onChange={(e) => c.setPrefs({ raceName: e.target.value })} />
+                  </Field>
+                </div>
+                <Field label="Laps">
+                  <input type="number" min={0} max={10000} className={inputClass} value={prefs.raceLaps} disabled={active}
+                    onChange={(e) => c.setPrefs({ raceLaps: Math.max(0, Math.min(10000, Math.floor(Number(e.target.value) || 0))) })} />
+                </Field>
+                <div className="col-span-2">
+                  <Field label="Time limit (s)" hint="0 = none; finish on the first lap after it">
+                    <input type="number" min={0} max={86400} className={inputClass} value={prefs.raceTimeLimitS} disabled={active}
+                      onChange={(e) => c.setPrefs({ raceTimeLimitS: Math.max(0, Math.min(86400, Math.floor(Number(e.target.value) || 0))) })} />
+                  </Field>
+                </div>
+                {!c.raceInfo() && <p className="col-span-3 text-xs text-amber">Set a lap count or a time limit.</p>}
+              </div>
+            )}
             <div className="grid grid-cols-3 gap-2 pt-1">
               <Button variant="go" onClick={() => void c.startSession()} disabled={!canStart}>Start</Button>
               <Button variant="primary" onClick={() => void c.stopSession()} disabled={!canStop}>Stop</Button>
               <Button variant="danger" onClick={() => setConfirmReset(true)} disabled={!session && !deviceBusy}>Reset</Button>
             </div>
-            {!connected && <p className="text-xs text-mute">Connect the Arduino or start simulation to time a session.</p>}
+            {!connected && <p className="text-xs text-mute">Connect the timer (USB or network) or start simulation to time a session.</p>}
             {session && (
               <div className="flex items-center justify-between border-t border-line pt-3 text-xs text-mute">
                 <span>
@@ -161,7 +195,7 @@ export function TimingView() {
 
       <Modal open={confirmReset} title="Reset session?" onClose={() => setConfirmReset(false)}>
         <p className="text-sm text-soft">
-          This clears the session on the Arduino and the live board
+          This clears the session on the timer and the live board
           {session ? ` (“${session.name}”, ${laps.length} lap${laps.length === 1 ? '' : 's'})` : ''}.
         </p>
         <div className="mt-5 flex flex-wrap justify-end gap-2">

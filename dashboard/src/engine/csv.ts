@@ -34,7 +34,7 @@ export function sessionsToCsv(sessions: readonly Session[]): string {
         [
           s.name,
           s.driver,
-          s.source === 'simulation' ? 'SIMULATION' : 'arduino',
+          s.source === 'simulation' ? 'SIMULATION' : s.source === 'remote' ? 'network' : 'arduino',
           started,
           s.status,
           s.fw ?? '',

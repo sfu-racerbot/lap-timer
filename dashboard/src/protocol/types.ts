@@ -23,8 +23,8 @@ export interface HelloMsg extends Base {
   hist: number;
   /** 1 when the device decides race completion itself (ESP32 firmware). */
   race?: number;
-  /** 1 when the device supports the net_* commands (ESP32 firmware). */
-  net?: number;
+  /** 1 when the device has the Bluetooth LE link and the ble_* / auth commands (ESP32 firmware). */
+  ble?: number;
 }
 
 export interface DeviceConfig {
@@ -133,27 +133,33 @@ export interface FinishMsg extends Base {
   why: string; // 'laps' | 'time'
 }
 
-/** ESP32: Wi-Fi/backend link status, in reply to net_status / net_config. */
-export interface NetMsg extends Base {
-  type: 'net';
-  on: boolean;
-  wifi: string;
-  ssid: string;
-  ip: string;
-  rssi: number;
-  url: string;
-  dev: string;
-  key_set: boolean;
-  pass_set: boolean;
-  tls_ca: boolean;
-  pending: number;
-  dropped: number;
-  ok: number;
-  fail: number;
-  since_ok_ms?: number;
-  err: string;
-  poll_ms: number;
-  time: boolean;
+/** ESP32: Bluetooth link status, in reply to ble_status / ble_pass / ble_clear. Never contains the passcode. */
+export interface BleMsg extends Base {
+  type: 'ble';
+  name: string; // advertised name, e.g. RB-LapTimer-3F2A
+  addr: string;
+  conn: boolean;
+  sub: boolean; // a client is subscribed to notifications
+  mtu: number;
+  pass_set: boolean; // race-control passcode configured
+  authed: boolean; // the connected Bluetooth client may control the timer
+  lock_ms: number; // unlock attempts blocked for this long after repeated failures
+  enc: number; // 1 = encrypted link required (BLE_REQUIRE_ENCRYPTION)
+  connects: number;
+  tx_q: number; // bytes waiting to be notified
+  tx_drop: number; // messages dropped because the queue was full
+  rx_lost: number; // command frames lost (counter gaps)
+  rx_bad: number;
+  rx_big: number;
+  notify_err: number;
+}
+
+/** ESP32: race-control challenge, in reply to auth_begin over Bluetooth. */
+export interface AuthMsg extends Base {
+  type: 'auth';
+  salt: string; // hex
+  iter: number; // PBKDF2 iterations
+  nonce: string; // hex, single use
 }
 
 export interface ErrMsg extends Base {
@@ -186,7 +192,8 @@ export type DeviceMessage =
   | ErrMsg
   | AckMsg
   | FinishMsg
-  | NetMsg;
+  | BleMsg
+  | AuthMsg;
 
 export type MessageType = DeviceMessage['type'];
 
@@ -203,6 +210,10 @@ export type Command =
   | { cmd: 'diag'; on: boolean }
   | { cmd: 'clear_counters' }
   | { cmd: 'sync'; sid: number; from: number }
-  | { cmd: 'net_status' };
+  | { cmd: 'ble_status' }
+  | { cmd: 'auth_begin' }
+  | { cmd: 'auth'; mac: string }
+  | { cmd: 'ble_pass'; pass: string }
+  | { cmd: 'ble_clear' };
 
 export type CommandName = Command['cmd'];

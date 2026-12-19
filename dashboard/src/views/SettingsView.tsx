@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { NetworkSettings } from '../components/NetPanel';
+import { BluetoothSettings } from '../components/BluetoothPanels';
 import { sensorPinLabel } from '../components/RacePanels';
 import { Button, Field, inputClass, Panel } from '../components/ui';
 import type { DeviceConfig } from '../protocol/types';
@@ -110,7 +110,7 @@ export function SettingsView() {
           <li>Settings are saved on the timer (UNO: EEPROM, ESP32: flash) and survive power cycles. They can only be changed while no session is armed or running.</li>
         </ul>
       </Panel>
-      <NetworkSettings />
+      <BluetoothSettings />
     </div>
   );
 }

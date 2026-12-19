@@ -12,23 +12,20 @@ const VIEWS: { id: ViewName; label: string }[] = [
   { id: 'settings', label: 'Settings' },
 ];
 
-function prefsTimerOk(id: string): boolean {
-  return /^[A-Za-z0-9_-]{1,32}$/.test(id);
-}
-
 export function Header({ view, onView }: { view: ViewName; onView(v: ViewName): void }) {
   const c = useController();
-  const { link, session, sim, remote } = useSnapshot();
-  const isRemote = link.mode === 'remote';
+  const { link, session, sim, ble } = useSnapshot();
+  const isBle = link.mode === 'bluetooth';
 
   const linkPill =
     link.status === 'connected'
       ? link.stale
         ? { value: 'No data', tone: 'amber' as const, pulse: true }
-        : { value: sim ? 'Simulated' : isRemote ? 'Network' : 'USB', tone: sim ? ('amber' as const) : ('green' as const) }
-      : link.status === 'connecting'
-        ? { value: remote.stream === 'retrying' ? 'Reconnecting' : 'Connecting', tone: 'amber' as const, pulse: true }
+        : { value: sim ? 'Simulated' : isBle ? 'Bluetooth' : 'USB', tone: sim ? ('amber' as const) : ('green' as const) }
+      : link.status === 'connecting' || ble.reconnecting
+        ? { value: ble.reconnecting ? 'Reconnecting' : 'Connecting', tone: 'amber' as const, pulse: true }
         : { value: 'Offline', tone: 'mute' as const };
+  const idle = link.status === 'disconnected' && !ble.reconnecting;
 
   const sensorPill =
     link.status !== 'connected' || link.beam === null
@@ -83,27 +80,31 @@ export function Header({ view, onView }: { view: ViewName; onView(v: ViewName): 
           <Pill label="Link" {...linkPill} />
           <Pill label="Sensor" {...sensorPill} />
           <Pill label="Session" value={st} tone={sessionTone} pulse={st === 'armed'} />
-          {link.status === 'disconnected' ? (
+          {isBle && link.status === 'connected' && (
+            <Pill label="Control" value={ble.authed ? 'Unlocked' : 'View only'} tone={ble.authed ? 'green' : 'amber'} />
+          )}
+          {idle ? (
             <>
               <Button
                 variant="primary"
                 onClick={() => void c.connectSerial()}
                 disabled={!webSerialSupported()}
-                title={webSerialSupported() ? 'Choose the timer’s USB serial port (UNO or ESP32)' : 'Web Serial needs Chrome or Edge'}
+                title={webSerialSupported() ? 'Choose the timer’s USB serial port (UNO or ESP32)' : 'Web Serial needs Chrome or Edge on a computer'}
               >
                 Connect USB
               </Button>
               <Button
-                onClick={() => void c.connectRemote()}
-                disabled={!prefsTimerOk(c.getSnapshot().prefs.timerId)}
-                title="Connect to the Wi-Fi timer through the website backend (Settings → Network timer)"
+                variant="primary"
+                onClick={() => void c.connectBluetooth()}
+                disabled={!ble.support.ok}
+                title={ble.support.ok ? 'Choose the ESP32 timer (RB-LapTimer-…) over Bluetooth' : ble.support.message}
               >
-                Network timer
+                Connect Bluetooth
               </Button>
               <Button onClick={() => void c.startSimulation()}>Simulation</Button>
             </>
           ) : (
-            <Button onClick={() => void c.disconnect()}>{sim ? 'Exit simulation' : 'Disconnect'}</Button>
+            <Button onClick={() => void c.disconnect()}>{sim ? 'Exit simulation' : ble.reconnecting ? 'Stop reconnecting' : 'Disconnect'}</Button>
           )}
         </div>
       </div>

@@ -1,8 +1,12 @@
 import type { DeviceConfig } from '../protocol/types';
 import type { Finish, RaceInfo } from '../race/race';
 
-/** serial = USB (Web Serial), remote = network timer via the backend. */
-export type DataSource = 'serial' | 'simulation' | 'remote';
+/**
+ * serial = USB (Web Serial), bluetooth = ESP32 over Web Bluetooth.
+ * 'remote' only appears in sessions recorded by the retired Wi-Fi/backend
+ * version (git history before feature/esp32-bluetooth); kept so they still load.
+ */
+export type DataSource = 'serial' | 'bluetooth' | 'simulation' | 'remote';
 export type SessionStatus = 'armed' | 'running' | 'stopped' | 'interrupted';
 
 /** A lap as measured by the timer device. All times are device microseconds. */
@@ -30,7 +34,7 @@ export interface Session {
   notes: string[]; // resets, connection loss, history gaps
   race?: RaceInfo; // set when the session is a heat of a race
   finish?: Finish; // set when the heat reached its race format's finish
-  timerId?: string; // network timer id (remote sessions)
+  timerId?: string; // legacy: network timer id of 'remote' sessions
   board?: string; // device board reported in hello
 }
 

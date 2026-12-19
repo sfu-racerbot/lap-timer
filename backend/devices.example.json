@@ -1,7 +1,0 @@
-[
-  {
-    "id": "lt-01",
-    "name": "Track timer (example; generate a real secret with npm run add-device)",
-    "secret": "replace-with-64-hex-characters-from-npm-run-add-device"
-  }
-]

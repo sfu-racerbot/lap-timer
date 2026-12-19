@@ -1,11 +1,11 @@
 // Build-time constants for the ESP32 (esp32dev) firmware. Runtime sensor
 // settings are changed from the dashboard (set_config) and stored in NVS.
-// Network credentials are NOT here: they are provisioned over USB serial
-// (net_config) and stored in NVS, so no secret is ever compiled in or
-// committed. See docs/ESP32_SETUP.md.
+// The Bluetooth race-control passcode is NOT here: it is set over USB serial
+// (ble_pass) and only a salted PBKDF2 key derived from it is stored in NVS,
+// so no secret is ever compiled in or committed. See docs/ESP32_SETUP.md.
 #pragma once
 
-#define FW_VERSION "2.0.0-esp32"
+#define FW_VERSION "3.0.0-esp32-ble"
 #define PROTOCOL_VERSION 1
 #define DEVICE_NAME "sfu-racerbot-laptimer"
 #define BOARD_NAME "esp32"
@@ -40,26 +40,32 @@
 #define DIAG_NOISE_EVENTS_PER_S 20
 
 #define EDGE_RING_SIZE 64  // power of two
-#define CMD_LINE_MAX 400   // net_config carries SSID, password, URL and key
+#define CMD_LINE_MAX 256   // longest command (ble_pass with a 64-char passcode) is ~110
 
-// ------------------------------------------------------------------ network
-#define OUTBOX_CAPACITY 64         // undelivered events kept (also persisted)
-#define SYNC_MAX_EVENTS 16         // events per request
-#define SYNC_BODY_MAX 6144         // request body buffer
-#define SYNC_RESPONSE_MAX 4096     // larger responses are rejected
-#define POLL_MS_DEFAULT 1000UL     // server may change it (poll_ms)
-#define POLL_MS_MIN 250UL
-#define POLL_MS_MAX 30000UL
-#define EVENT_FLUSH_MS 50UL        // send new events after at most this delay
-#define HTTP_CONNECT_TIMEOUT_MS 4000
-#define HTTP_TIMEOUT_MS 5000
-#define BACKOFF_BASE_MS 500UL
-#define BACKOFF_MAX_MS 30000UL
-#define WIFI_CONNECT_TIMEOUT_MS 20000UL
-#define OUTBOX_PERSIST_MS 3000UL   // at most one NVS write per 3 s
-#define NET_TASK_STACK 12288
-#define NET_TASK_CORE 0            // Arduino loop() (timing) runs on core 1
-#define NET_CMD_QUEUE_LEN 8
+// ------------------------------------------------------------ Bluetooth LE
+// GATT layout (docs/BLUETOOTH_PROTOCOL.md). Changing a UUID breaks every
+// deployed dashboard: keep these in step with dashboard/src/transport/bleUuids.ts.
+#define BLE_NAME_PREFIX "RB-LapTimer"  // advertised as RB-LapTimer-XXXX (end of the BT MAC)
+#define BLE_SERVICE_UUID "b5d10001-8c3e-4f6a-9e21-6a7c3f0d2b14"
+#define BLE_RX_CHAR_UUID "b5d10002-8c3e-4f6a-9e21-6a7c3f0d2b14"  // dashboard -> timer: write
+#define BLE_TX_CHAR_UUID "b5d10003-8c3e-4f6a-9e21-6a7c3f0d2b14"  // timer -> dashboard: notify
 
-// Request path that is signed (the URL prefix, if any, is not part of it).
-#define SYNC_PATH "/api/v1/device/sync"
+#define BLE_PREFERRED_MTU 247  // offered to the client; 23 (20-byte payload) always works
+#define BLE_FRAME_MAX 244      // largest ATT payload handled (MTU 247 - 3)
+#define BLE_RX_QUEUE_LEN 32    // frames/events from the BLE host task to loop()
+#define BLE_TX_QUEUE_BYTES 8192  // whole messages waiting to be notified
+#define BLE_NOTIFY_BURST 8     // frames handed to the stack per loop() pass
+#define BLE_TX_POWER_DBM 9     // +9 dBm, the ESP32 maximum
+
+// PBKDF2 iterations for the race-control passcode. Derivation runs once, on
+// the device when the passcode is set (~0.5 s) and in the browser on unlock.
+#define BLE_AUTH_ITERATIONS 10000UL
+
+// 1: also require an encrypted (LE Secure Connections, "Just Works") link for
+// the timing characteristics. Protects against passive eavesdropping but
+// makes the operating system show a pairing prompt, and support differs
+// between browsers and platforms, so it is off until tested on the club's
+// laptops and phones (docs/HARDWARE_TESTING.md §11).
+#ifndef BLE_REQUIRE_ENCRYPTION
+#define BLE_REQUIRE_ENCRYPTION 0
+#endif

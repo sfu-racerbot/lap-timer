@@ -1,12 +1,13 @@
-# ESP32 Timer: Build, Flash and Provision
+# ESP32 Timer: Build, Flash and Connect over Bluetooth
 
 > **Status: compiled and tested in software only.** No ESP32 has been flashed yet. The board's manufacturer, USB-serial chip and flash size are **unconfirmed** (see §1). The receiver's 3.3 V compatibility is **unverified** (see [WIRING.md](WIRING.md)). Work through the ESP32 section of [HARDWARE_TESTING.md](HARDWARE_TESTING.md) before relying on it.
 
-The ESP32 firmware (`firmware/src/esp32/`) uses the **same timing core** as the UNO (`lib/LapCore`: debounce, polarity, minimum lap, noise rejection, diagnostics, 16-crossing history) and the **same USB serial protocol**. It adds:
+The ESP32 firmware (`firmware/src/esp32/`) uses the **same timing core** as the UNO (`lib/LapCore`: debounce, polarity, minimum lap, noise rejection, diagnostics) and the **same USB serial protocol**. It adds:
 
 * 1 µs timestamps (`esp_timer`, crystal-derived), compared with the UNO's 4 µs resonator-derived `micros()`
 * race formats with an on-device finish ([RACE_FORMATS.md](RACE_FORMATS.md))
-* Wi-Fi station mode and an authenticated, buffered link to the website backend ([NETWORK_API.md](NETWORK_API.md))
+* a **Bluetooth LE** service, so the dashboard can connect straight from a laptop or phone with Web Bluetooth: no Wi-Fi, no backend ([BLUETOOTH_PROTOCOL.md](BLUETOOTH_PROTOCOL.md))
+* a 128-crossing history for recovering laps missed during a Bluetooth drop-out
 
 The UNO firmware is unchanged and remains the fallback. Both are built from the same PlatformIO project.
 
@@ -29,7 +30,7 @@ pio pkg exec -p tool-esptoolpy -- esptool.py --port COM5 flash_id
 | USB-serial chip | VID:PID: `10C4:EA60` = CP2102, `1A86:7523`/`1A86:55D4` = CH340/CH9102 | |
 | Board vendor / listing | | |
 
-* **Flash < 4 MB?** The current image uses 922 KB of the 1.25 MB app partition (70.3%). With 2 MB flash, add `board_upload.flash_size = 2MB` and a matching partition table to the `esp32dev` env.
+* **Flash < 4 MB?** The current image uses 596 KB of the 1.25 MB app partition (45.4%). With 2 MB flash, add `board_upload.flash_size = 2MB` and a matching partition table to the `esp32dev` env.
 * **Not a classic ESP32** (S3/C3, etc.)? The timing code uses classic-ESP32 GPIO registers (`GPIO.in`, `GPIO.status`), so a new env and small changes are needed. Ask before buying a different board.
 * Windows needs the driver for the USB-serial chip (Silicon Labs CP210x or WCH CH34x) if the board doesn't show up as a COM port.
 
@@ -56,47 +57,40 @@ build_flags = -DSENSOR_PIN=27 -DCORE_DEBUG_LEVEL=0
 
 The build **fails on purpose** (static_assert) for GPIO 6–11 (connected to flash) and the strapping pins 0, 2, 5, 12 and 15. GPIO 34–39 are allowed but have no internal pull-up, so the firmware rejects `pullup:true` for them.
 
-### HTTPS root certificate (production only)
+## 3. Set the race-control passcode (USB, once)
 
-For an `https://` backend, copy `firmware/include/RootCA.example.h` to `firmware/include/RootCA.h`, paste the root CA certificate(s) of the production host, and rebuild. `RootCA.h` is gitignored. It holds only public certificates, but they are deployment-specific. Without it the firmware refuses `https://` URLs (`tls_ca_missing`) and never falls back to unverified TLS. Plain `http://` works for the local reference backend on a trusted LAN.
+Anyone near the timer can connect over Bluetooth and **watch**. Starting, stopping, resetting and changing settings over Bluetooth need a passcode, which is set **over USB only** and never compiled into the firmware or the dashboard.
 
-## 3. Provision Wi-Fi and backend credentials (USB only)
+1. Dashboard → **Connect USB** → pick the ESP32's port.
+2. **Settings → Bluetooth (ESP32)**: enter the passcode twice and click **Save passcode on the ESP32**. 8–64 characters (letters, digits, spaces and punctuation except `"` and `\`). Use a long one, such as three or four random words. Takes about a second.
+3. Share it only with the people who run sessions. To change it, set a new one: this also ends any current Bluetooth unlock. **Remove passcode** (or `{"cmd":"ble_clear","id":1}`) disables race control over Bluetooth entirely.
 
-Secrets are **never compiled in** and never stored in the repository. They are sent once over USB serial and stored in the ESP32's NVS flash.
+The ESP32 stores only a random salt and a PBKDF2-derived key in NVS flash, never the passcode itself. It cannot be read back, over USB or Bluetooth. Without a terminal you can send the same command by hand: `{"cmd":"ble_pass","pass":"three random words here","id":1}`.
 
-1. On the backend machine: `cd backend`, then `npm run add-device -- lt-01 "Track timer"`. It prints one `net_config` line containing a fresh 256-bit key. The key is written only to the gitignored `backend/devices.json`.
-2. Fill in your Wi-Fi name and password and the backend URL the timer can reach (a LAN IP, not `localhost`).
-3. Send the line over USB. Use `pio device monitor -b 115200`, paste it and press Enter (or any serial terminal that sends a newline):
+## 4. Connect
 
-```json
-{"cmd":"net_config","ssid":"TrackWiFi","pass":"…","url":"http://192.168.1.20:8787","dev":"lt-01","key":"<64 hex>","on":true,"id":1}
-```
+**Over Bluetooth** (Chrome or Edge on Windows/macOS/ChromeOS, Chrome on Android; the page must be HTTPS or `http://localhost`):
 
-4. The timer answers `ack` and a `net` message. Watch `wifi` go `connecting` → `connected`, and `ok` count up. The **Diagnostics → Network link** panel shows the same once the dashboard is connected over USB.
+1. Power the ESP32 (USB power bank or laptop). It advertises as **`RB-LapTimer-XXXX`**; the four characters come from its Bluetooth address and are shown in Diagnostics.
+2. Open the dashboard (`https://sfuracerbot.ca/lap-timer/` once deployed, or `npm run dev` → `http://localhost:5173`).
+3. Click **Connect Bluetooth** and choose the timer in the browser's chooser. On Android, allow the Bluetooth (and if asked, Location/Nearby devices) permission.
+4. Live timing, laps and history appear. To control the timer, enter the passcode in **Unlock race control** on the Timing view.
+5. If the link drops, the dashboard reconnects by itself and recovers missed laps. The timer keeps timing regardless; nothing is lost while the browser is away, up to 128 crossings.
 
-| Command (USB only) | Effect |
-|---|---|
-| `net_config` | Any subset of `ssid`, `pass`, `url`, `dev`, `key` (≥16 chars), `on`. Values cannot contain `"` or `\`. Lines up to 400 bytes. |
-| `net_status` | Replies `net`: Wi-Fi state, IP, RSSI, URL, device id, `key_set`/`pass_set` (never the values), `tls_ca`, pending/dropped events, sync counters, last error, `poll_ms`, clock synced. |
-| `net_clear` | Erases all network settings and secrets from NVS. Do this before giving the board away. |
+iPhones and iPads cannot connect over Bluetooth (no browser there supports Web Bluetooth), nor can Firefox or desktop Safari. Use USB from a computer for those cases. The dashboard says so when it detects them.
 
-From the network, all three are refused with `forbidden`. A compromised backend can therefore neither read nor change the Wi-Fi password or key.
-
-**Rotating a key**: delete the device from `backend/devices.json`, run `add-device` again, and send the new `net_config` line.
-
-**Wi-Fi notes**: the ESP32 supports 2.4 GHz only, with WPA2-Personal (SSID + password). WPA2-Enterprise networks (e.g. eduroam / SFU) are **not supported** by this firmware. Use a phone hotspot or a dedicated router at the track.
-
-## 4. Use it
-
-* **Over USB** (no Wi-Fi needed): Dashboard → **Connect USB** → pick the ESP32's port. It behaves like the UNO, plus race formats. Most ESP32 dev boards also reset when the port opens (auto-reset circuit), so treat a reconnect as a restart until §10 of the hardware checklist shows otherwise.
-* **Over the network**: run the backend (see `backend/README.md`), open the dashboard it serves, set **Settings → Network timer**, then click **Network timer**. Timing continues on the ESP32 whether or not a browser is connected.
-* USB serial stays active while the network link is up, so you can diagnose a networked timer by plugging in a laptop.
+**Over USB** (fallback, also for setup): **Connect USB** → pick the port. Everything is allowed over USB, no passcode needed. Most ESP32 dev boards reset when the port opens (auto-reset circuit), so treat a USB reconnect as a restart until HARDWARE_TESTING §10.2 shows otherwise. Bluetooth connections never reset the board. USB and Bluetooth can be connected at the same time; both see live events.
 
 ## 5. Behaviour summary
 
 | Situation | What happens |
 |---|---|
-| Wi-Fi drops mid-session | Timing continues. Laps are buffered (64 events, persisted to flash) and delivered on reconnect without duplicates. |
-| Backend down | Same as above, with retry backoff up to 30 s. |
-| Power loss | The session in progress ends (`interrupted` on the website). Laps already delivered are safe. Buffered laps written to flash (≤3 s old at most missing) are sent after reboot. |
-| Two browsers | Both see live laps. Only operators (token) can start or stop. |
+| Bluetooth drops mid-session | Timing continues on the ESP32. The dashboard reconnects automatically (0.5 s … 15 s backoff), unlocks again with the key held in memory, and requests missed laps with `sync`. |
+| Dashboard closed during a session | Same: open it again and connect; the session continues if it was started from this browser, otherwise the laps of the device's session are shown from `sync`. |
+| Power loss | The session in progress ends (`interrupted`). Laps already shown in the browser are kept in its history. |
+| Second phone tries to connect | Refused while one client is connected (the timer stops advertising). USB still works. |
+| Wrong passcodes | 5 free attempts, then 30 s lockout, doubling up to 10 min. |
+
+## 6. Previous Wi-Fi firmware
+
+The Wi-Fi + backend firmware (`2.0.0-esp32`, `net_config`, HTTPS sync) was replaced by Bluetooth. It is preserved in git history at commit `7f2bd70` on `main`, with its backend, Cloudflare Worker and documentation.

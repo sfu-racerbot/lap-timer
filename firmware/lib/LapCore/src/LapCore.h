@@ -12,6 +12,13 @@
 
 #include <stdint.h>
 
+#ifndef LAPCORE_HISTORY
+#define LAPCORE_HISTORY 16
+#endif
+#if LAPCORE_HISTORY < 2 || LAPCORE_HISTORY > 255
+#error "LAPCORE_HISTORY must be 2-255"
+#endif
+
 namespace lapcore {
 
 enum class SessionState : uint8_t { Idle = 0, Armed = 1, Running = 2, Stopped = 3 };
@@ -57,7 +64,9 @@ typedef void (*EventSink)(const Event& ev, void* ctx);
 
 class LapTimer {
  public:
-  static const uint8_t kHistory = 16;  // crossing timestamps kept for resync
+  // Crossing timestamps kept for resync (sync command). 16 on the UNO (2 KB
+  // RAM); the ESP32 build raises it with -DLAPCORE_HISTORY. Max 255.
+  static const uint8_t kHistory = LAPCORE_HISTORY;
 
   LapTimer();
 

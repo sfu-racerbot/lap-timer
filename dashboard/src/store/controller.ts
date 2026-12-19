@@ -1,28 +1,34 @@
-// AppController: owns the transport, the TimingEngine, the simulator and
-// persistence, and exposes an immutable snapshot for React.
+// AppController: owns the transport (USB, Bluetooth or simulation), the
+// TimingEngine, the simulator and browser-local persistence, and exposes an
+// immutable snapshot for React. The dashboard talks only to the timer: it
+// makes no HTTP/API requests (tests/noBackend.test.ts checks this).
 
 import { TimingEngine, type LinkInfo, type LogEntry } from '../engine/engine';
 import { isActive, newDeviceSid, newSessionId, type Session } from '../engine/session';
 import type { RaceInfo } from '../race/race';
-import { fetchJson, listTimers, RemoteTransport, type TimerSummary } from '../transport/remote';
 import { encodeCommand } from '../protocol/parse';
-import type { AckMsg, Command, DeviceConfig } from '../protocol/types';
+import type { AckMsg, AuthMsg, Command, DeviceConfig } from '../protocol/types';
 import { generateExampleSession } from '../sim/exampleSession';
 import { realClock, VirtualDevice, type AutoLapSettings } from '../sim/virtualDevice';
+import { authMac, deriveAuthKey, passcodeProblem } from '../transport/bleAuth';
 import { SimTransport } from '../transport/simTransport';
 import type { Transport } from '../transport/types';
+import { BleTransport, webBluetoothSupport, type BleSupport, type BluetoothApi } from '../transport/webBluetooth';
 import { WebSerialTransport } from '../transport/webSerial';
 import { loadPrefs, loadSessions, savePrefs, saveSessions, type Prefs } from './storage';
 
-const TOKEN_KEY = 'racerbot.remoteToken';
+/** Delays between automatic Bluetooth reconnect attempts (the last one repeats). */
+export const BLE_RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000, 15000];
 
-function loadToken(): string {
-  try {
-    return (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(TOKEN_KEY)) || '';
-  } catch {
-    return '';
-  }
-}
+const ERROR_TEXT: Record<string, string> = {
+  auth_required: 'race control is locked over Bluetooth. Unlock it with the operator passcode (Timing → Unlock race control).',
+  auth_unset:
+    'no race-control passcode is set on this timer. Connect it over USB and set one in Settings → Bluetooth, then unlock.',
+  auth_failed: 'wrong passcode.',
+  locked: 'too many wrong passcodes. Wait a few minutes and try again.',
+  no_challenge: 'the unlock challenge expired. Try again.',
+  forbidden: 'only allowed over USB.',
+};
 
 export const ACK_TIMEOUT_MS = 2500;
 
@@ -49,16 +55,23 @@ export interface Snapshot {
   prefs: Prefs;
   toasts: readonly Toast[];
   sim: SimState | null;
-  remote: RemoteState;
+  ble: BleState;
 }
 
-export interface RemoteState {
-  /** Access token for the local reference backend (kept for this tab only). */
-  hasToken: boolean;
-  timers: TimerSummary[] | null;
-  timersError: string | null;
-  stream: 'connecting' | 'open' | 'retrying' | null;
-  streamDetail: string;
+export interface BleState {
+  /** Whether this browser/page can use Web Bluetooth, with the reason if not. */
+  support: BleSupport;
+  /** Name of the chosen timer (kept while reconnecting). */
+  deviceName: string | null;
+  /** Automatic reconnect in progress after the link dropped. */
+  reconnecting: boolean;
+  attempt: number;
+  /** This Bluetooth connection may send race-control commands. */
+  authed: boolean;
+  unlocking: boolean;
+  /** A key derived from the passcode is held in memory to re-unlock after a reconnect. */
+  rememberedKey: boolean;
+  frames: { lostFrames: number; malformed: number; oversize: number; framesRx: number; framesTx: number } | null;
 }
 
 interface Pending {
@@ -83,18 +96,15 @@ export class AppController {
   private version = 0;
   private emitQueued = false;
   private tickTimer: ReturnType<typeof setInterval>;
-  private remoteToken = loadToken();
-  private remote: RemoteState = {
-    hasToken: false,
-    timers: null,
-    timersError: null,
-    stream: null,
-    streamDetail: '',
-  };
-  private adopting: number | null = null;
-  private adoptFailed = new Set<number>();
-  /** Injectable for tests. */
-  fetchImpl: typeof fetch = (...a: Parameters<typeof fetch>) => fetch(...a);
+  /** Injectable for tests: navigator.bluetooth stand-in. */
+  bluetoothApi: BluetoothApi | undefined = undefined;
+  private bleTransport: BleTransport | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private bleAuthed = false;
+  private bleUnlocking = false;
+  private bleReconnectAttempt = 0;
+  /** Derived passcode key, memory only, for re-unlocking the same timer after a drop. */
+  private bleKey: { deviceId: string; salt: string; iter: number; key: CryptoKey } | null = null;
 
   constructor() {
     this.history = loadSessions();
@@ -113,10 +123,7 @@ export class AppController {
       active.notes.push(`${new Date().toLocaleTimeString()} — Dashboard reloaded while the session was active.`);
       this.engine.session = active;
     }
-    this.engine.subscribe(() => {
-      this.maybeAdoptRemoteSession();
-      this.queueEmit();
-    });
+    this.engine.subscribe(() => this.queueEmit());
     this.tickTimer = setInterval(() => this.engine.tick(), 500);
     this.rebuild();
   }
@@ -149,7 +156,16 @@ export class AppController {
             booting: this.sim.device.booting,
           }
         : null,
-      remote: { ...this.remote, hasToken: !!this.remoteToken },
+      ble: {
+        support: webBluetoothSupport(this.bluetoothApi ? { hasApi: true, secure: true } : {}),
+        deviceName: this.bleTransport?.device.name ?? null,
+        reconnecting: this.bleTransport !== null && this.transport === null && this.bleReconnectAttempt > 0,
+        attempt: this.bleReconnectAttempt,
+        authed: this.bleAuthed,
+        unlocking: this.bleUnlocking,
+        rememberedKey: this.bleKey !== null,
+        frames: this.bleTransport ? { ...this.bleTransport.stats } : null,
+      },
     };
   }
 
@@ -260,7 +276,9 @@ export class AppController {
     try {
       const ack = await this.send(cmd);
       if (!ack.ok) {
-        this.toast('error', `${failText}: device replied "${ack.err ?? 'error'}"`);
+        if (ack.err === 'auth_required' || ack.err === 'auth_unset') this.setBleAuthed(false);
+        const why = ack.err && ERROR_TEXT[ack.err] ? ERROR_TEXT[ack.err] : `device replied "${ack.err ?? 'error'}"`;
+        this.toast('error', `${failText}: ${why}`);
         return null;
       }
       return ack;
@@ -289,6 +307,24 @@ export class AppController {
     await this.openTransport(t);
   }
 
+  /** Must be called from a user gesture: opens the browser's Bluetooth chooser. */
+  async connectBluetooth(): Promise<void> {
+    let t: BleTransport;
+    try {
+      t = await BleTransport.request(this.bluetoothApi ?? undefined);
+    } catch (err) {
+      if ((err as DOMException)?.name === 'NotFoundError') return; // chooser cancelled
+      this.toast('error', (err as Error).message);
+      return;
+    }
+    await this.disconnect();
+    if (this.bleKey && this.bleKey.deviceId !== t.device.id) this.bleKey = null;
+    this.bleTransport = t;
+    this.bleReconnectAttempt = 0;
+    if (!(await this.openTransport(t))) this.bleTransport = null;
+    this.queueEmit();
+  }
+
   async startSimulation(board: 'uno' | 'esp32' = 'esp32'): Promise<void> {
     await this.disconnect();
     const device = new VirtualDevice(realClock, { board });
@@ -301,37 +337,62 @@ export class AppController {
     await this.openTransport(transport);
   }
 
-  private async openTransport(t: Transport): Promise<void> {
+  /** Opens a link and starts the hello handshake. Returns false if it could not be opened. */
+  private async openTransport(t: Transport): Promise<boolean> {
     this.engine.attach(t.kind, t.label);
     try {
       await t.open({
         onData: (text) => this.engine.receiveChunk(text),
+        onLog: (text, isError) => {
+          this.engine.addLog('sys', 'link', text, isError);
+          this.queueEmit();
+        },
         onClose: (reason, isError) => {
           if (this.transport !== t) return;
           this.transport = null;
           this.clearHelloTimers();
           this.failPending(reason);
+          this.setBleAuthed(false);
           this.engine.detach(reason, isError);
-          this.toast('error', `Connection lost: ${reason}`);
+          if (t === this.bleTransport && isError) {
+            this.toast('error', `${reason}. Reconnecting automatically; timing continues on the ESP32.`);
+            this.scheduleBleReconnect();
+          } else {
+            this.toast('error', `Connection lost: ${reason}`);
+          }
         },
       });
     } catch (err) {
-      if (t.kind === 'remote') {
-        this.engine.detach(`could not reach the server (${(err as Error).message})`, true);
-        this.toast('error', `Could not connect to the timer: ${(err as Error).message}`);
-        return;
+      const msg = (err as Error).message;
+      if (t.kind === 'bluetooth') {
+        this.engine.detach(`could not connect over Bluetooth (${msg})`, true);
+        if (this.bleReconnectAttempt === 0) {
+          this.toast('error', `Could not connect to the timer over Bluetooth: ${msg}. Check it is powered and in range.`);
+        }
+        return false;
       }
-      this.engine.detach(`could not open port (${(err as Error).message})`, true);
+      this.engine.detach(`could not open port (${msg})`, true);
       this.toast('error', 'Could not open the serial port. Close the PlatformIO/Arduino serial monitor and try again.');
-      return;
+      return false;
     }
     this.transport = t;
-    await t.write('\n').catch(() => undefined); // flush any partial line on the device
-    // Opening the port resets an UNO; its bootloader runs ~1–2 s before the
-    // firmware sends hello. Ask explicitly in case it did not reset.
     const openedAt = performance.now();
     const helloSeen = () => (this.engine.link.helloAt ?? -1) >= openedAt;
     this.clearHelloTimers();
+    if (t.kind === 'bluetooth') {
+      // Connecting over Bluetooth never resets the ESP32: ask at once, then
+      // unlock again with the remembered key and resynchronise (the engine
+      // requests any laps completed while the link was down).
+      if (this.bleReconnectAttempt > 0) this.toast('success', 'Bluetooth reconnected.');
+      this.bleReconnectAttempt = 0;
+      void this.send({ cmd: 'hello' }).catch(() => undefined);
+      void this.autoUnlock();
+      void this.requestBleStatus();
+    } else {
+      await t.write('\n').catch(() => undefined); // flush any partial line on the device
+    }
+    // Opening the port resets an UNO; its bootloader runs ~1–2 s before the
+    // firmware sends hello. Ask explicitly in case it did not reset.
     for (const delay of [300, 2200, 4500]) {
       this.helloTimers.push(
         setTimeout(() => {
@@ -345,13 +406,15 @@ export class AppController {
           this.engine.addLog('sys', 'link', 'No hello from device after 7 s', true);
           this.toast(
             'error',
-            t.kind === 'remote'
-              ? 'The timer is not reporting to the server. Check it is powered and connected to Wi-Fi (Diagnostics over USB: net_status).'
+            t.kind === 'bluetooth'
+              ? 'The timer accepted the Bluetooth connection but is not answering. Check it runs the Bluetooth firmware (v3 or later).'
               : 'No response from the device. Check the firmware is uploaded and the correct port was chosen.',
           );
         }
       }, 7000),
     );
+    this.queueEmit();
+    return true;
   }
 
   private clearHelloTimers(): void {
@@ -359,19 +422,166 @@ export class AppController {
     this.helloTimers = [];
   }
 
+  private scheduleBleReconnect(): void {
+    const t = this.bleTransport;
+    if (!t || this.reconnectTimer) return;
+    const delay = BLE_RECONNECT_DELAYS_MS[Math.min(this.bleReconnectAttempt, BLE_RECONNECT_DELAYS_MS.length - 1)];
+    this.bleReconnectAttempt++;
+    this.engine.addLog('sys', 'link', `Bluetooth reconnect attempt ${this.bleReconnectAttempt} in ${delay} ms`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.bleTransport !== t || this.transport) return;
+      void this.openTransport(t).then((ok) => {
+        if (!ok && this.bleTransport === t) this.scheduleBleReconnect();
+      });
+    }, delay);
+    this.queueEmit();
+  }
+
+  private cancelBleReconnect(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.bleReconnectAttempt = 0;
+  }
+
   async disconnect(): Promise<void> {
     this.clearHelloTimers();
+    this.cancelBleReconnect();
     const t = this.transport;
     this.transport = null;
+    this.bleTransport = null;
+    this.setBleAuthed(false);
     this.failPending('Disconnected');
     if (t) await t.close();
     if (this.sim) {
       clearInterval(this.sim.timer);
       this.sim = null;
     }
-    this.remote.stream = null;
     this.engine.detach('closed by user');
     this.queueEmit();
+  }
+
+  // ------------------------------------------------------------ Bluetooth race control
+
+  private setBleAuthed(on: boolean): void {
+    if (this.bleAuthed === on) return;
+    this.bleAuthed = on;
+    this.queueEmit();
+  }
+
+  get isBluetooth(): boolean {
+    return this.transport?.kind === 'bluetooth';
+  }
+
+  /** Bluetooth only: proves the operator passcode to the timer. Returns true when unlocked. */
+  async unlock(passcode: string): Promise<boolean> {
+    if (!this.connected || !(this.transport instanceof BleTransport)) {
+      this.toast('error', 'Connect the timer over Bluetooth first.');
+      return false;
+    }
+    const problem = passcodeProblem(passcode);
+    if (problem) {
+      this.toast('error', `Unlock: ${problem}`);
+      return false;
+    }
+    const device = this.transport.device;
+    this.bleUnlocking = true;
+    this.queueEmit();
+    try {
+      const ch = await this.challenge();
+      if (!ch) return false;
+      const key = await deriveAuthKey(passcode, ch.salt, ch.iter);
+      const ok = await this.answer(key, ch.nonce);
+      if (ok) {
+        this.bleKey = { deviceId: device.id, salt: ch.salt, iter: ch.iter, key };
+        this.toast('success', 'Race control unlocked for this Bluetooth connection.');
+      }
+      return ok;
+    } catch (err) {
+      this.toast('error', `Unlock: ${(err as Error).message}`);
+      return false;
+    } finally {
+      this.bleUnlocking = false;
+      this.queueEmit();
+    }
+  }
+
+  /** Forgets the remembered key; the next reconnect stays read-only until unlocked again. */
+  forgetBleKey(): void {
+    this.bleKey = null;
+    this.queueEmit();
+  }
+
+  /** The challenge received since auth_begin was sent (read via a call so TS does not narrow it). */
+  private latestChallenge(): AuthMsg | null {
+    return this.engine.link.authChallenge;
+  }
+
+  private async challenge(): Promise<{ salt: string; iter: number; nonce: string } | null> {
+    this.engine.link.authChallenge = null;
+    const ack = await this.command({ cmd: 'auth_begin' }, 'Unlock');
+    const ch = this.latestChallenge();
+    if (!ack || !ch) return null;
+    return ch;
+  }
+
+  private async answer(key: CryptoKey, nonce: string): Promise<boolean> {
+    const mac = await authMac(key, nonce);
+    const ack = await this.command({ cmd: 'auth', mac }, 'Unlock');
+    this.setBleAuthed(!!ack);
+    return !!ack;
+  }
+
+  /** After a (re)connect: unlock silently with the key derived earlier in this tab. */
+  private async autoUnlock(): Promise<void> {
+    const t = this.transport;
+    const k = this.bleKey;
+    if (!(t instanceof BleTransport) || !k || k.deviceId !== t.device.id) return;
+    try {
+      this.engine.link.authChallenge = null;
+      const ack = await this.send({ cmd: 'auth_begin' });
+      const ch = this.latestChallenge();
+      if (!ack.ok || !ch || this.transport !== t) return;
+      if (ch.salt !== k.salt || ch.iter !== k.iter) {
+        this.bleKey = null; // passcode changed on the timer
+        this.toast('info', 'The race-control passcode changed on the timer. Unlock again.');
+        return;
+      }
+      const reply = await this.send({ cmd: 'auth', mac: await authMac(k.key, ch.nonce) });
+      if (reply.ok) this.setBleAuthed(true);
+      else if (reply.err === 'auth_failed') this.bleKey = null;
+    } catch {
+      /* link dropped again; the next reconnect retries */
+    }
+    this.queueEmit();
+  }
+
+  /** ESP32 over USB: sets the race-control passcode required over Bluetooth. */
+  async setBlePasscode(passcode: string): Promise<boolean> {
+    if (!this.connected || this.transport?.kind !== 'serial') {
+      this.toast('error', 'Connect the ESP32 over USB to set the passcode.');
+      return false;
+    }
+    const problem = passcodeProblem(passcode);
+    if (problem) {
+      this.toast('error', `Passcode not set: ${problem}`);
+      return false;
+    }
+    const ack = await this.command({ cmd: 'ble_pass', pass: passcode }, 'Passcode not set');
+    if (ack) this.toast('success', 'Race-control passcode saved on the ESP32. Bluetooth clients must unlock again.');
+    return !!ack;
+  }
+
+  async clearBlePasscode(): Promise<boolean> {
+    if (!this.connected || this.transport?.kind !== 'serial') return false;
+    const ack = await this.command({ cmd: 'ble_clear' }, 'Passcode not cleared');
+    if (ack) this.toast('success', 'Passcode removed. Race control over Bluetooth is disabled until a new one is set.');
+    return !!ack;
+  }
+
+  /** ESP32: Bluetooth link status (no secrets). */
+  async requestBleStatus(): Promise<void> {
+    if (this.connected && this.engine.link.device?.ble === 1) await this.send({ cmd: 'ble_status' }).catch(() => undefined);
   }
 
   // ------------------------------------------------------------ session control
@@ -379,7 +589,7 @@ export class AppController {
   async startSession(): Promise<void> {
     const link = this.engine.link;
     if (!this.connected || !link.device) {
-      this.toast('error', 'Connect the Arduino (or start simulation) first.');
+      this.toast('error', 'Connect the timer over USB or Bluetooth (or start simulation) first.');
       return;
     }
     if (link.deviceState === 'armed' || link.deviceState === 'running') {
@@ -405,11 +615,9 @@ export class AppController {
       rejected: 0,
       notes: [],
       ...(race ? { race } : {}),
-      ...(this.transport?.kind === 'remote' ? { timerId: this.prefs.timerId } : {}),
       board: link.device.board,
     };
     this.engine.setSession(session);
-    this.transport?.setSessionMeta?.({ name: session.name, driver: session.driver, ...(race ? { race } : {}) });
     this.engine.awaitingStart = session.sid;
     const ack = await this.command(
       {
@@ -468,17 +676,12 @@ export class AppController {
 
   async applyConfig(cfg: Partial<DeviceConfig>): Promise<boolean> {
     const ack = await this.command({ cmd: 'set_config', ...cfg }, 'Configuration not applied');
-    if (ack) this.toast('success', 'Sensor configuration saved to the Arduino (EEPROM).');
+    if (ack) this.toast('success', `Sensor configuration saved on the ${this.engine.link.device?.board?.startsWith('esp32') ? 'ESP32 (flash)' : 'Arduino (EEPROM)'}.`);
     return !!ack;
   }
 
   async setDiagnostics(on: boolean): Promise<void> {
     if (this.connected) await this.command({ cmd: 'diag', on }, 'Diagnostics mode');
-  }
-
-  /** ESP32 over USB only: Wi-Fi and backend link status (net_* is refused remotely). */
-  async requestNetStatus(): Promise<void> {
-    if (this.connected && this.transport?.kind === 'serial') await this.command({ cmd: 'net_status' }, 'Network status');
   }
 
   async clearCounters(): Promise<void> {
@@ -493,135 +696,6 @@ export class AppController {
     const timeLimitMs = Math.max(0, Math.floor(p.raceTimeLimitS)) * 1000;
     if (!laps && !timeLimitMs) return undefined;
     return { name: p.raceName.trim() || 'Race', laps, timeLimitMs };
-  }
-
-  // ------------------------------------------------------------ network timer
-
-  setRemoteToken(token: string): void {
-    this.remoteToken = token.trim();
-    try {
-      if (this.remoteToken) sessionStorage.setItem(TOKEN_KEY, this.remoteToken);
-      else sessionStorage.removeItem(TOKEN_KEY);
-    } catch {
-      /* storage unavailable: keep in memory */
-    }
-    this.queueEmit();
-  }
-
-  async refreshTimers(): Promise<void> {
-    try {
-      this.remote.timers = await listTimers(this.prefs.apiBase, this.remoteToken || undefined, this.fetchImpl);
-      this.remote.timersError = null;
-    } catch (err) {
-      this.remote.timers = null;
-      this.remote.timersError = (err as Error).message;
-    }
-    this.queueEmit();
-  }
-
-  async connectRemote(timerId = this.prefs.timerId): Promise<void> {
-    const id = timerId.trim();
-    if (!id) {
-      this.toast('error', 'Enter the timer id (Settings → Network timer).');
-      return;
-    }
-    if (id !== this.prefs.timerId) this.setPrefs({ timerId: id });
-    await this.disconnect();
-    this.adoptFailed.clear();
-    const t = new RemoteTransport({
-      apiBase: this.prefs.apiBase,
-      timerId: id,
-      token: this.remoteToken || undefined,
-      fetch: this.fetchImpl,
-      onLinkChange: (state, detail) => {
-        this.remote.stream = state;
-        this.remote.streamDetail = detail ?? '';
-        if (state === 'retrying') this.engine.addLog('sys', 'link', `Server stream lost; ${detail ?? 'reconnecting'}`, true);
-        this.queueEmit();
-      },
-    });
-    await this.openTransport(t);
-    if (this.transport === t) void this.importServerHistory();
-  }
-
-  /** Imports sessions stored by the backend for the connected timer. */
-  async importServerHistory(): Promise<number> {
-    const timerId = this.prefs.timerId;
-    if (!timerId) return 0;
-    let sessions: Session[];
-    try {
-      sessions = await fetchJson<Session[]>(
-        `${this.prefs.apiBase.replace(/\/+$/, '')}/timers/${encodeURIComponent(timerId)}/sessions`,
-        this.remoteToken || undefined,
-        this.fetchImpl,
-      );
-    } catch (err) {
-      this.toast('error', `Could not load server history: ${(err as Error).message}`);
-      return 0;
-    }
-    let changed = 0;
-    for (const srv of sessions) {
-      const local = this.history.find((h) => h.id === srv.id || (h.source === 'remote' && h.timerId === timerId && h.sid === srv.sid));
-      if (!local) {
-        this.history.push({ ...srv, source: 'remote', notes: [...(srv.notes ?? [])] });
-        changed++;
-        continue;
-      }
-      if (local === this.engine.session && isActive(local)) continue; // live: the stream is authoritative
-      // Merge laps the server has that this browser missed (device-measured, deduplicated by lap number).
-      let added = false;
-      for (const l of srv.laps) {
-        if (!local.laps.some((x) => x.lap === l.lap)) {
-          local.laps.push(l);
-          added = true;
-        }
-      }
-      if (added) local.laps.sort((a, b) => a.lap - b.lap);
-      if (srv.finish && !local.finish) local.finish = srv.finish;
-      const serverDone = srv.status === 'stopped' || srv.status === 'interrupted';
-      if (serverDone && isActive(local)) {
-        local.status = srv.status;
-        local.endedAt = srv.endedAt;
-      }
-      if (added) changed++;
-    }
-    if (changed) this.save();
-    return changed;
-  }
-
-  /**
-   * Spectating: when the network timer is running a session this browser did
-   * not start, load it from the server so its laps are shown live.
-   */
-  private maybeAdoptRemoteSession(): void {
-    if (this.transport?.kind !== 'remote') return;
-    const link = this.engine.link;
-    const sid = link.deviceSid;
-    if (!sid || (link.deviceState !== 'armed' && link.deviceState !== 'running')) return;
-    const cur = this.engine.session;
-    if (cur && cur.sid === sid) return;
-    if (isActive(cur) || this.adopting === sid || this.adoptFailed.has(sid)) return;
-    this.adopting = sid;
-    const timerId = this.prefs.timerId;
-    void fetchJson<Session>(
-      `${this.prefs.apiBase.replace(/\/+$/, '')}/timers/${encodeURIComponent(timerId)}/sessions/${sid}`,
-      this.remoteToken || undefined,
-      this.fetchImpl,
-    )
-      .then((srv) => {
-        if (this.engine.link.deviceSid !== sid || isActive(this.engine.session)) return;
-        const existing = this.history.find((h) => h.source === 'remote' && h.timerId === timerId && h.sid === sid);
-        const s: Session = existing ?? { ...srv, source: 'remote', notes: [...(srv.notes ?? [])] };
-        s.notes.push(`${new Date().toLocaleTimeString()} — Watching a session started elsewhere.`);
-        if (!existing) this.history.push(s);
-        this.engine.setSession(s);
-        this.persistSession(s);
-        this.toast('info', `Watching "${s.name}" on timer ${timerId}.`);
-      })
-      .catch(() => this.adoptFailed.add(sid))
-      .finally(() => {
-        this.adopting = null;
-      });
   }
 
   // ------------------------------------------------------------ simulation controls

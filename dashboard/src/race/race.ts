@@ -7,7 +7,7 @@
 // count every vehicle's crossings as laps of one session.
 // Rules and limitations: docs/RACE_FORMATS.md.
 //
-// This file has no imports so the backend can use it unchanged.
+// This file has no imports, so it stays a pure, self-contained rule set.
 
 export interface RaceFormat {
   /** Heat finishes on the crossing that completes this lap. 0 = off. */

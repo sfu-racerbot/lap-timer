@@ -18,6 +18,7 @@ export interface Config {
   staticDir: string | null;
   operatorToken?: string;
   viewerToken?: string;
+  publicView: boolean;
   corsOrigins: string[];
 }
 
@@ -32,6 +33,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     staticDir: staticDir && existsSync(staticDir) ? staticDir : null,
     operatorToken: env.RB_OPERATOR_TOKEN || undefined,
     viewerToken: env.RB_VIEWER_TOKEN || undefined,
+    publicView: env.RB_PUBLIC_VIEW === 'true' || env.RB_PUBLIC_VIEW === '1',
     corsOrigins: (env.RB_CORS_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
   };
 }

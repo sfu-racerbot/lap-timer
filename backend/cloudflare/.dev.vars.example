@@ -2,3 +2,4 @@
 RB_DEVICES=[{"id":"sim-01","secret":"<64 hex from npm run add-device>"}]
 RB_OPERATOR_TOKEN=<long random token for local testing>
 RB_BASE_PATH=/lap-timer
+RB_PUBLIC_VIEW=true

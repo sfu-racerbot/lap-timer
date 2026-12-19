@@ -24,6 +24,8 @@ The dashboard can be dropped into the static **Astro** website at `sfuracerbot.c
 
 The ESP32 path is: timer → Wi-Fi → **backend** (stores results, relays commands) → dashboard in any browser. Production hosting on sfuracerbot.ca is **prepared but not deployed**: static dashboard files for the Astro site, plus a Cloudflare Worker for the API ([docs/ASTRO_INTEGRATION.md](docs/ASTRO_INTEGRATION.md)). [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) lists what's still needed. Until then, run the reference backend in `backend/` on a laptop.
 
+**Who can do what (approved by Bryan):** anyone can watch the hosted dashboard (live timing, sessions, race standings) without signing in. Starting, stopping and resetting sessions, changing sensor settings and diagnostics need the **operator token** (Settings → Network timer). Timers authenticate with their own HMAC key. Details: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#access-model).
+
 ## Contents
 
 ```
@@ -99,7 +101,7 @@ If you installed PlatformIO through the VS Code extension, `pio` may not be on y
 
 ### 0. Clone the repository
 
-The official repository is https://github.com/sfu-racerbot/lap-timer. Pushing needs write access from a repository admin. Changes go in through branches and pull requests; never push directly to `main`.
+The official repository is https://github.com/sfu-racerbot/lap-timer. Pushing needs write access from a repository admin. After the initial upload, changes go in through branches and pull requests; don't push directly to `main`, and never force-push.
 
 ```powershell
 git clone https://github.com/sfu-racerbot/lap-timer.git
@@ -272,7 +274,7 @@ None of these have been done yet. The full checklist with tables to fill in is [
 |---|---|
 | **Connect USB** is greyed out | Use Chrome or Edge, and open the page over `http://localhost` or HTTPS. |
 | **Network timer** is greyed out | Set a timer id in Settings → Network timer. |
-| Network timer: "operator token" error | Paste the operator token in Settings → Network timer (viewing needs none unless `RB_VIEWER_TOKEN` is set). |
+| Network timer: "operator token" error | Watching needs no token. To start/stop/reset or change settings, paste the operator token in Settings → Network timer (ask the team lead). With `RB_VIEWER_TOKEN` set, viewing needs a token too. |
 | ESP32 not reaching the backend | Connect it over USB and open Diagnostics → Network link: check `wifi`, `err` and the URL (a LAN IP, not `localhost`). |
 | The port can't be opened | Close the PlatformIO serial monitor, Arduino IDE or any other dashboard tab. |
 | "No response from the device" | Check the firmware is uploaded (`pio run -e uno -t upload`) and the right port was chosen. Look at the Diagnostics log. |

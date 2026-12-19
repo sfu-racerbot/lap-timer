@@ -9,7 +9,8 @@ https://sfuracerbot.ca/lap-timer/api/v1/*   lap timer API: a Cloudflare Worker o
 ```
 
 * **The dashboard stays a separate app.** It's one `index.html` plus hashed assets, with no client router. Astro copies everything in `public/` to the output unchanged, so the dashboard needs no Astro components, adapters or rewrites. The same build also keeps working standalone (USB timing, simulation).
-* **Same origin for page and API.** That means no CORS, and Cloudflare Access cookies apply automatically.
+* **Same origin for page and API.** That means no CORS.
+* **Public viewing, authenticated control** (approved by Bryan): anyone can watch; starting, stopping, resetting and changing settings need the operator token (section 3).
 * **The website build stays fully static.** The only server-side piece is the Worker, which runs on its own route next to the site.
 
 Status of each part:
@@ -18,7 +19,8 @@ Status of each part:
 |---|---|
 | Dashboard build for `/lap-timer/` + copy into an Astro project | Done and tested: a real Astro 5 static build served the dashboard and its assets at `/lap-timer/` |
 | Worker + Durable Object (`backend/cloudflare/`) | Done and tested locally in the Workers runtime (`wrangler dev`) with a simulated ESP32. **Not deployed**: needs Bryan's approval and the Cloudflare account owner |
-| Cloudflare Access sign-in | Implemented and unit-tested (token verification, operator list). Access applications not created yet |
+| Public viewing + operator token | Implemented and unit-tested (`RB_PUBLIC_VIEW`, on in `wrangler.toml`). Operator token secret not created yet |
+| Cloudflare Access sign-in | Implemented and unit-tested; optional, not used in the approved setup |
 | Website repository changes | Not made. This repo has no access to the website repository; the steps are below |
 
 ---
@@ -104,7 +106,10 @@ npx wrangler login                  # account that owns the sfuracerbot.ca zone
 cd ..; npm run add-device -- lt-01 "Track timer"; cd cloudflare
 Get-Content ..\devices.json -Raw | npx wrangler secret put RB_DEVICES
 
-# In wrangler.toml: uncomment `routes`, and fill RB_ACCESS_TEAM_DOMAIN / RB_ACCESS_AUD (section 3)
+# Operator token (section 3): generated locally and piped in, never typed into a file
+node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))" | npx wrangler secret put RB_OPERATOR_TOKEN
+
+# In wrangler.toml: uncomment `routes`. Keep RB_PUBLIC_VIEW = "true".
 npm run deploy
 curl https://sfuracerbot.ca/lap-timer/api/v1/health     # {"ok":true,...}
 ```
@@ -118,32 +123,42 @@ To try the Worker locally with no account: copy `.dev.vars.example` to `.dev.var
 | Name | Kind | Value |
 |---|---|---|
 | `RB_BASE_PATH` | var | `/lap-timer` |
-| `RB_ACCESS_TEAM_DOMAIN`, `RB_ACCESS_AUD` | var | from the Access application (section 3) |
-| `RB_OPERATOR_EMAILS` | var | comma-separated emails allowed to start/stop. Empty = everyone Access admits |
+| `RB_PUBLIC_VIEW` | var | `"true"`: anyone may view; control needs the operator token |
+| `RB_ACCESS_TEAM_DOMAIN`, `RB_ACCESS_AUD` | var | empty in the approved setup; only for the team-only alternative (section 3) |
+| `RB_OPERATOR_EMAILS` | var | with Access only: emails allowed to start/stop. Empty = everyone Access admits |
 | `RB_CORS_ORIGINS` | var | empty (same origin); only for a different-origin setup |
 | `RB_DEVICES` | **secret** | contents of `backend/devices.json` |
-| `RB_OPERATOR_TOKEN`, `RB_VIEWER_TOKEN` | **secret**, optional | bearer tokens (scripts, or the no-Access option) |
+| `RB_OPERATOR_TOKEN` | **secret** | bearer token that controls timers. Without it (and without Access), nobody can control timers |
+| `RB_VIEWER_TOKEN` | **secret** | leave unset: it can't be combined with `RB_PUBLIC_VIEW` |
 
-`workers_dev = false` keeps the Worker off `*.workers.dev`, which would bypass Access.
+`workers_dev = false` keeps the Worker off `*.workers.dev` (a second, unplanned hostname for the API).
 
 ---
 
 ## 3. Authentication
 
-### Recommended: Cloudflare Access (team sign-in), as on dashboard.sfuracerbot.ca
+### Approved: public viewing, token to operate
+
+Bryan approved public viewing (December 2026). `RB_PUBLIC_VIEW = "true"` is set in `wrangler.toml`.
+
+* **Anyone** can open `sfuracerbot.ca/lap-timer/`, list timers, watch live laps, and read sessions and race standings. No sign-in, no token.
+* **Operators** paste the operator token under Settings → Network timer (kept in `sessionStorage` for that tab only, never in the build). Only then are `start`, `stop`, `reset`, `set_config`, `diag`, `clear_counters` and `ping` accepted. Without the token the API answers `401 unauthorized` and the dashboard says so.
+* **Fails closed:** if `RB_OPERATOR_TOKEN` isn't set, nobody can control timers.
+* **ESP32 timers** authenticate every sync with their own HMAC key ([NETWORK_API.md](NETWORK_API.md) §1.1), as before.
+* **No Cloudflare Access application** over `/lap-timer/`: it would make viewing team-only again.
+
+Share the token only with the people who run sessions, and rotate it (`wrangler secret put RB_OPERATOR_TOKEN`) when that group changes. It's one shared secret, not individual accounts.
+
+### Alternative (not chosen): team-only with Cloudflare Access
+
+Kept for reference, in case viewing should become team-only later. Set `RB_PUBLIC_VIEW = "false"`, then:
 
 1. **Access application "Lap timer"**: self-hosted, domain `sfuracerbot.ca`, path `lap-timer`. Policy: Allow, the team's emails or email domain. This covers the dashboard page **and** its API.
-2. **Access application "Lap timer devices"**: path `lap-timer/api/v1/device`, policy **Bypass**, Everyone. The ESP32 can't sign in interactively. It authenticates every request with its own HMAC key instead ([NETWORK_API.md](NETWORK_API.md) §1.1).
+2. **Access application "Lap timer devices"**: path `lap-timer/api/v1/device`, policy **Bypass**, Everyone. The ESP32 can't sign in interactively.
 3. Copy application 1's **AUD tag** and the team domain (`<team>.cloudflareaccess.com`) into `RB_ACCESS_AUD` and `RB_ACCESS_TEAM_DOMAIN`.
 4. Optional: set `RB_OPERATOR_EMAILS` so only some members can start/stop timers. The others can still watch.
 
-The Worker checks the `Cf-Access-Jwt-Assertion` token on every browser request (signature, audience, issuer, expiry). A request that reaches it any other way is refused. The browser needs nothing extra: same-origin requests carry the Access cookie. When the sign-in expires, the dashboard shows *"Your sign-in has expired: reload the page to sign in again."* The operator-token field in Settings isn't needed with Access.
-
-### Alternative: public viewing, token to operate
-
-If results should be public, skip Access and set the `RB_OPERATOR_TOKEN` secret. Anyone can watch, and only someone who pastes the token (Settings → Network timer, kept for the browser tab only) can control timers. Simpler, but a shared secret instead of individual accounts.
-
-**Decision needed from Bryan:** team-only (Access) or public viewing (token)?
+The Worker then checks the `Cf-Access-Jwt-Assertion` token on every browser request (signature, audience, issuer, expiry). When the sign-in expires, the dashboard shows *"Your sign-in has expired: reload the page to sign in again."*
 
 ---
 
@@ -153,9 +168,10 @@ The numbers in [NETWORK_API.md](NETWORK_API.md) §4 apply. Each timer makes abou
 
 ## 5. Checklist
 
-- [ ] Bryan approves: Worker deployment on the sfuracerbot.ca Cloudflare account, and the auth model (section 3)
+- [x] Auth model: public viewing, operator token to control (Bryan, December 2026)
+- [ ] Bryan approves: Worker deployment on the sfuracerbot.ca Cloudflare account
 - [ ] Account owner: staging test of the route next to the static site
-- [ ] Access applications created (2), AUD and team domain in `wrangler.toml`
+- [ ] `RB_OPERATOR_TOKEN` secret set and shared with operators only; anonymous `POST …/commands` with `"cmd":"stop"` returns 401
 - [ ] `RB_DEVICES` secret set; Worker deployed; `/lap-timer/api/v1/health` OK
 - [ ] Dashboard built with `build:astro` and added to the website repository (Option A or B), linked from the navigation
 - [ ] ESP32 flashed with `RootCA.h`, provisioned with `https://sfuracerbot.ca/lap-timer`; HARDWARE_TESTING §10.2 run against production

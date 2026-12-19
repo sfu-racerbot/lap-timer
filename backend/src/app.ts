@@ -13,6 +13,13 @@ export interface AppOptions {
   operatorToken?: string;
   /** If set, every /api/v1/timers route requires a viewer or operator token. */
   viewerToken?: string;
+  /**
+   * Anyone may view timers, sessions and races, without a token or sign-in.
+   * Control (start/stop/reset/set_config/diag/...) still needs the operator
+   * token or an operator's Access identity; with neither configured, nobody
+   * can control timers (fail closed). Cannot be combined with viewerToken.
+   */
+  publicView?: boolean;
   /** Origins allowed for cross-origin browser requests (exact match). */
   corsOrigins?: string[];
   now?: () => number;
@@ -36,6 +43,12 @@ const MAX_DEVICE_BODY = 64 * 1024;
 const MAX_BROWSER_BODY = 8 * 1024;
 const ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const CLIENT_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/**
+ * Commands the backend answers from its own state, only to the asking client
+ * (hub.command). They change nothing, so viewing rights are enough. Every
+ * other command reaches the timer and needs operating rights.
+ */
+export const READ_ONLY_COMMANDS: ReadonlySet<string> = new Set(['hello', 'status', 'get_config', 'sync']);
 
 function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
@@ -53,6 +66,7 @@ async function readLimited(req: Request, limit: number): Promise<Uint8Array | nu
 
 export function createApp(opts: AppOptions) {
   const { hub } = opts;
+  if (opts.publicView && opts.viewerToken) throw new Error('createApp: publicView and viewerToken cannot both be set');
   const openStreams = new Set<() => void>();
   const now = opts.now ?? Date.now;
   const keepAliveMs = opts.keepAliveMs ?? 15000;
@@ -73,6 +87,7 @@ export function createApp(opts: AppOptions) {
 
   async function canView(req: Request): Promise<boolean> {
     if (tokenIs(req, opts.viewerToken) || tokenIs(req, opts.operatorToken)) return true;
+    if (opts.publicView) return true;
     if (opts.access) return (await opts.access.identify(req)) !== null;
     return !opts.viewerToken;
   }
@@ -83,6 +98,7 @@ export function createApp(opts: AppOptions) {
       const who = await opts.access.identify(req);
       return !!who && (operatorEmails.length === 0 || operatorEmails.includes(who.email));
     }
+    if (opts.publicView) return false; // public read never implies control
     return opts.operatorToken ? false : canView(req);
   }
 
@@ -201,7 +217,6 @@ export function createApp(opts: AppOptions) {
 
   async function postCommand(req: Request, timerId: string): Promise<Response> {
     const h = cors(req);
-    if (!(await canOperate(req))) return json({ error: 'unauthorized' }, 401, h);
     const raw = await readLimited(req, MAX_BROWSER_BODY);
     if (!raw) return json({ error: 'body_too_large' }, 413, h);
     let body: { client?: unknown; line?: unknown; meta?: unknown };
@@ -211,6 +226,11 @@ export function createApp(opts: AppOptions) {
       return json({ error: 'bad_json' }, 400, h);
     }
     if (typeof body.client !== 'string' || !CLIENT_RE.test(body.client)) return json({ error: 'bad_client' }, 400, h);
+    const cmd = typeof body.line === 'object' && body.line !== null ? (body.line as { cmd?: unknown }).cmd : undefined;
+    // Viewing rights were checked by the router; anything else needs control rights.
+    if (!(typeof cmd === 'string' && READ_ONLY_COMMANDS.has(cmd)) && !(await canOperate(req))) {
+      return json({ error: 'unauthorized' }, 401, h);
+    }
     const r = hub.command(timerId, body.client, body.line, body.meta);
     if (!r.ok) return json({ error: r.error }, r.status, h);
     return json({ ok: true, queued: r.queued, ...(r.cseq ? { cseq: r.cseq } : {}) }, r.queued ? 202 : 200, h);

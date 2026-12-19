@@ -105,14 +105,14 @@ Base `/api/v1`. JSON responses. CORS is allowed only for origins in `RB_CORS_ORI
 | `GET /health` | none | `{"ok":true,"epoch":…,"api":1}` |
 | `GET /timers` | viewer | List of timers: `id`, `name`, `online`, `lastSeenMs`, `fw`, `board`, `state`, `sid`, `laps`, `rssi`, `viewers`. |
 | `GET /timers/:id/stream?client=<id>` | viewer | **Server-Sent Events**. Each `data:` line is one serial-protocol message (`hello`, `cfg`, `status`/`hb`, `state`, `first`, `lap`, `finish`, `ack`, …) with a per-connection `seq` starting at 1. `: keepalive` comments every 15 s. `client` is a random id (8–64 chars) chosen by the browser; acks for its commands go only to it. |
-| `POST /timers/:id/commands` | operator | Body `{"client":"…","line":{<serial command with id>},"meta":{"name","driver","race"}?}`. `202 {"ok":true,"queued":true,"cseq":n}` once queued for the device. The device's `ack` arrives on the stream. `hello`, `status`, `get_config` and `sync` are answered from the backend's copy (`200`, not queued). Errors: `401 unauthorized`, `400 bad_command`/`bad_field_*`/`bad_meta`/`bad_client`, `404 unknown_timer`, `409 timer_offline`. |
+| `POST /timers/:id/commands` | viewer for `hello`, `status`, `get_config`, `sync`; operator for every other command | Body `{"client":"…","line":{<serial command with id>},"meta":{"name","driver","race"}?}`. `202 {"ok":true,"queued":true,"cseq":n}` once queued for the device. The device's `ack` arrives on the stream. `hello`, `status`, `get_config` and `sync` are answered from the backend's copy (`200`, not queued). Errors: `401 unauthorized`, `400 bad_command`/`bad_field_*`/`bad_meta`/`bad_client`, `404 unknown_timer`, `409 timer_offline`. |
 | `GET /timers/:id/sessions` | viewer | All stored sessions (same shape as the dashboard's `Session`, `source:"remote"`). |
 | `GET /timers/:id/sessions/:sid` | viewer | One session. |
 | `GET /timers/:id/races` | viewer | Heats grouped by race name and format, ranked: `[{name, heats, format, standings[], winners[]}]`. See [RACE_FORMATS.md](RACE_FORMATS.md). |
 
 **Command lifetime**: a queued command that the device has not acknowledged within **8 s** fails with an ack `{"ok":false,"err":"timeout"}`. Commands also fail (`err:"device_restarted"`) if the device reboots before running them. The dashboard waits 10 s for an ack over the network (2.5 s over USB).
 
-**Tokens** (reference backend): `RB_OPERATOR_TOKEN` (start/stop/reset/config) and optional `RB_VIEWER_TOKEN` (read access). Both are sent as `Authorization: Bearer …`. The dashboard keeps the token in `sessionStorage` for the current tab only. For production on sfuracerbot.ca, the team's SSO (e.g. Cloudflare Access) should replace these tokens. See [DEPLOYMENT.md](DEPLOYMENT.md).
+**Access**: `RB_OPERATOR_TOKEN` (start/stop/reset/config and every other command that reaches the timer) and either `RB_PUBLIC_VIEW=true` (anyone may view) or an optional `RB_VIEWER_TOKEN` (read access). Tokens are sent as `Authorization: Bearer …`. The dashboard keeps the token in `sessionStorage` for the current tab only. Production on sfuracerbot.ca uses public viewing with the operator token, as approved by Bryan. With `RB_PUBLIC_VIEW` and no operator token, nobody can control timers. See [DEPLOYMENT.md](DEPLOYMENT.md#access-model).
 
 ---
 

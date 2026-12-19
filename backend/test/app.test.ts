@@ -131,6 +131,55 @@ describe('browser endpoints', () => {
     expect((await gated.fetch(new Request(`${BASE}/api/v1/health`))).status).toBe(200);
   });
 
+  describe('public viewing', () => {
+    const cmd = (a: ReturnType<typeof createApp>, line: Record<string, unknown>, auth?: string) =>
+      a.fetch(
+        new Request(`${BASE}/api/v1/timers/lt-01/commands`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...(auth ? { authorization: auth } : {}) },
+          body: JSON.stringify({ client: 'client-12345678', line }),
+        }),
+      );
+
+    it('lets anyone read and use read-only commands, but control needs the operator token', async () => {
+      const pub = createApp({ hub, publicView: true, operatorToken: 'operator-token' });
+      await deviceRequest(syncBody());
+      expect((await pub.fetch(new Request(`${BASE}/api/v1/timers`))).status).toBe(200);
+      expect((await pub.fetch(new Request(`${BASE}/api/v1/timers/lt-01/sessions`))).status).toBe(200);
+      expect((await pub.fetch(new Request(`${BASE}/api/v1/timers/lt-01/races`))).status).toBe(200);
+      for (const c of ['hello', 'status', 'get_config']) expect((await cmd(pub, { cmd: c, id: 1 })).status).toBe(200);
+      expect((await cmd(pub, { cmd: 'sync', id: 2, sid: 7 })).status).toBe(200);
+      for (const c of ['start', 'stop', 'reset', 'set_config', 'diag', 'clear_counters', 'ping']) {
+        expect((await cmd(pub, { cmd: c, id: 3, sid: 9 })).status).toBe(401);
+        expect((await cmd(pub, { cmd: c, id: 3, sid: 9 }, 'Bearer wrong-token-xx')).status).toBe(401);
+      }
+      // Unknown or missing commands are refused before reaching the hub.
+      expect((await cmd(pub, { cmd: 'format_flash', id: 4 })).status).toBe(401);
+      expect((await cmd(pub, { id: 4 })).status).toBe(401);
+      expect((await cmd(pub, { cmd: 'stop', id: 5 }, 'Bearer operator-token')).status).toBe(202);
+    });
+
+    it('fails closed: with no operator token, nobody can control timers', async () => {
+      const pub = createApp({ hub, publicView: true });
+      await deviceRequest(syncBody());
+      expect((await pub.fetch(new Request(`${BASE}/api/v1/timers`))).status).toBe(200);
+      expect((await cmd(pub, { cmd: 'stop', id: 1 })).status).toBe(401);
+      expect((await cmd(pub, { cmd: 'hello', id: 2 })).status).toBe(200);
+    });
+
+    it('refuses to combine public viewing with a viewer token', () => {
+      expect(() => createApp({ hub, publicView: true, viewerToken: 'viewer-token' })).toThrow(/publicView/);
+    });
+
+    it('still requires a viewer token for read-only commands when viewing is gated', async () => {
+      const gated = createApp({ hub, viewerToken: 'viewer-token', operatorToken: 'operator-token' });
+      await deviceRequest(syncBody());
+      expect((await cmd(gated, { cmd: 'hello', id: 1 })).status).toBe(401);
+      expect((await cmd(gated, { cmd: 'hello', id: 1 }, 'Bearer viewer-token')).status).toBe(200);
+      expect((await cmd(gated, { cmd: 'stop', id: 2 }, 'Bearer viewer-token')).status).toBe(401);
+    });
+  });
+
   it('streams device-protocol messages as Server-Sent Events', async () => {
     await deviceRequest(syncBody());
     const ac = new AbortController();

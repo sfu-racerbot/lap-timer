@@ -100,6 +100,7 @@ async function main(): Promise<void> {
     hub,
     operatorToken: cfg.operatorToken,
     viewerToken: cfg.viewerToken,
+    publicView: cfg.publicView,
     corsOrigins: cfg.corsOrigins,
   });
   setInterval(() => hub.tick(), 1000).unref();
@@ -123,7 +124,8 @@ async function main(): Promise<void> {
     console.log(`  devices: ${devices.map((d) => d.id).join(', ') || '(none)'}`);
     console.log(`  data:    ${cfg.dataFile}`);
     console.log(`  static:  ${cfg.staticDir ?? '(dashboard not built; API only)'}`);
-    if (!cfg.operatorToken) console.log('  WARNING: no RB_OPERATOR_TOKEN set; anyone who can reach this server can control timers.');
+    if (cfg.publicView) console.log(`  viewing: public${cfg.operatorToken ? '' : ' (no RB_OPERATOR_TOKEN set: timer control is disabled)'}`);
+    else if (!cfg.operatorToken) console.log('  WARNING: no RB_OPERATOR_TOKEN set; anyone who can reach this server can control timers.');
   });
 }
 

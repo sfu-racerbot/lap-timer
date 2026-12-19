@@ -32,6 +32,8 @@ export interface Env {
   /** Secrets, alternative or addition to Access (bearer tokens). */
   RB_OPERATOR_TOKEN?: string;
   RB_VIEWER_TOKEN?: string;
+  /** "true": anyone may view; control still needs RB_OPERATOR_TOKEN or an Access operator. */
+  RB_PUBLIC_VIEW?: string;
 }
 
 const list = (s: string | undefined) =>
@@ -72,6 +74,7 @@ export class LapTimerHub extends DurableObject<Env> {
         corsOrigins: list(env.RB_CORS_ORIGINS),
         operatorToken: env.RB_OPERATOR_TOKEN || undefined,
         viewerToken: env.RB_VIEWER_TOKEN || undefined,
+        publicView: env.RB_PUBLIC_VIEW === 'true',
         access,
         operatorEmails: list(env.RB_OPERATOR_EMAILS),
       });

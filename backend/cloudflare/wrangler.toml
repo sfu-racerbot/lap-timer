@@ -20,7 +20,11 @@ preview_urls = false
 [vars]
 RB_BASE_PATH = "/lap-timer"
 RB_CORS_ORIGINS = ""
-# Cloudflare Access (recommended). Both values come from the Access application.
+# Approved by Bryan (Dec 2026): anyone may watch the dashboard. Race control and
+# settings still need the RB_OPERATOR_TOKEN secret (or an Access operator).
+# With neither configured, nobody can control timers.
+RB_PUBLIC_VIEW = "true"
+# Cloudflare Access (optional, for operator sign-in). Both values come from the Access application.
 RB_ACCESS_TEAM_DOMAIN = ""
 RB_ACCESS_AUD = ""
 # Emails allowed to start/stop timers; empty = every user Access lets in.
@@ -28,8 +32,8 @@ RB_OPERATOR_EMAILS = ""
 
 # Secrets (never in this file or the repository):
 #   npx wrangler secret put RB_DEVICES          # JSON array from `npm run add-device` (backend/devices.json)
-#   npx wrangler secret put RB_OPERATOR_TOKEN   # optional, if not using Access
-#   npx wrangler secret put RB_VIEWER_TOKEN     # optional
+#   npx wrangler secret put RB_OPERATOR_TOKEN   # needed to control timers (unless Access operators are set up)
+# Leave RB_VIEWER_TOKEN unset while RB_PUBLIC_VIEW = "true" (the Worker refuses both).
 
 [[durable_objects.bindings]]
 name = "LAP_TIMER"

@@ -48,10 +48,12 @@ Plain HTTP is acceptable only on a trusted LAN. The HMAC signatures still stop f
 
 Environment variables: see [../docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md#reference-backend-run-time-environment-variables). Secrets (`devices.json`) and data (`data/`) are gitignored.
 
+To mirror production (anyone may watch, only the token holder may control), also set `$env:RB_PUBLIC_VIEW = "true"`. Viewers then need no token at all; `start`, `stop`, `reset`, settings and diagnostics still need `RB_OPERATOR_TOKEN`. Without that token nobody can control timers in this mode.
+
 ## Tests
 
 ```powershell
-npm test          # 44 tests: auth, hub, HTTP API, Cloudflare pieces, end-to-end (virtual ESP32 + backend + dashboard)
+npm test          # 48 tests: auth, hub, HTTP API, Cloudflare pieces, end-to-end (virtual ESP32 + backend + dashboard)
 npm run typecheck
 cd cloudflare; npm ci; npm run check   # Worker typecheck + bundle (dry run, nothing deployed)
 ```

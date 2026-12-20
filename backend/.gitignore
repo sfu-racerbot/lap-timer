@@ -1,3 +1,0 @@
-# Device secrets and runtime data never go in the repository.
-devices.json
-data/

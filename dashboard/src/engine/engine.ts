@@ -1,6 +1,7 @@
 // TimingEngine: the single event-processing path for device messages. The
-// real Web Serial link and the simulated device both feed raw text chunks in
-// here, so simulation exercises exactly the same parsing and session logic.
+// USB (Web Serial) link, the Bluetooth link and the simulated device all feed
+// raw text in here, so every link uses exactly the same parsing and session
+// logic: sequence checks, duplicate laps, gap detection and lap recovery.
 
 import { LineBuffer } from '../protocol/lineBuffer';
 import { parseDeviceLine } from '../protocol/parse';
@@ -12,7 +13,8 @@ import type {
   DeviceMessage,
   DeviceState,
   HelloMsg,
-  NetMsg,
+  AuthMsg,
+  BleMsg,
   StatusMsg,
 } from '../protocol/types';
 import { detectFinish, describeFormat } from '../race/race';
@@ -40,7 +42,8 @@ export interface LinkInfo {
   counters: StatusMsg | null;
   countersAtMs: number | null;
   lastUp: number | null;
-  net: NetMsg | null; // ESP32 Wi-Fi/backend status (net_status reply)
+  ble: BleMsg | null; // ESP32 Bluetooth link status (ble_status reply)
+  authChallenge: AuthMsg | null; // latest race-control challenge (Bluetooth)
   rx: { lines: number; parseErrors: number; duplicates: number; gaps: number; overflow: number };
 }
 
@@ -84,7 +87,8 @@ function emptyLink(): LinkInfo {
     counters: null,
     countersAtMs: null,
     lastUp: null,
-    net: null,
+    ble: null,
+    authChallenge: null,
     rx: { lines: 0, parseErrors: 0, duplicates: 0, gaps: 0, overflow: 0 },
   };
 }
@@ -157,7 +161,7 @@ export class TimingEngine {
     this.link.stale = false;
     this.addLog('sys', 'link', `Disconnected: ${reason}`, isError);
     if (isActive(this.session)) {
-      this.note(`Connection lost (${reason}). Laps after this point are recovered on reconnect only if the Arduino did not reset.`);
+      this.note(`Connection lost (${reason}). Laps after this point are recovered on reconnect only if the timer did not reset.`);
       this.sessionChanged();
     }
     this.changed();
@@ -333,8 +337,11 @@ export class TimingEngine {
           this.sessionChanged();
         }
         break;
-      case 'net':
-        this.link.net = msg;
+      case 'ble':
+        this.link.ble = msg;
+        break;
+      case 'auth':
+        this.link.authChallenge = msg;
         break;
       case 'ack':
         if (!msg.ok) this.addLog('sys', 'nack', `Command ${msg.cmd} rejected: ${msg.err ?? 'unknown'}`, true);

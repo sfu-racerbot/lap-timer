@@ -2,7 +2,7 @@ import type { Command, DeviceMessage, MessageType } from './types';
 
 export type ParseResult = { ok: true; msg: DeviceMessage } | { ok: false; error: string };
 
-type FieldKind = 'uint' | 'int' | 'string' | 'bool' | 'bit' | 'state';
+type FieldKind = 'uint' | 'int' | 'string' | 'bool' | 'bit' | 'state' | 'hex';
 type Schema = Record<string, FieldKind>;
 
 const STATES = new Set(['idle', 'armed', 'running', 'stopped']);
@@ -11,7 +11,7 @@ const STATES = new Set(['idle', 'armed', 'running', 'stopped']);
 const SCHEMAS: Record<MessageType, Schema> = {
   hello: {
     dev: 'string', fw: 'string', proto: 'uint', boot: 'uint', board: 'string', res_us: 'uint', hist: 'uint',
-    'race?': 'uint', 'net?': 'uint',
+    'race?': 'uint', 'ble?': 'uint',
   },
   cfg: { blocked_level: 'bit', pullup: 'bool', debounce_us: 'uint', min_lap_ms: 'uint', block_warn_ms: 'uint' },
   hb: { up: 'uint', st: 'state', sid: 'uint', laps: 'uint', beam: 'bit', raw: 'bit', warn: 'bool', diag: 'bool' },
@@ -29,11 +29,12 @@ const SCHEMAS: Record<MessageType, Schema> = {
   err: { code: 'string', 'from?': 'uint', 'oldest?': 'uint' },
   ack: { id: 'uint', cmd: 'string', ok: 'bool', 'err?': 'string' },
   finish: { sid: 'uint', laps: 'uint', t: 'uint', us: 'uint', why: 'string' },
-  net: {
-    on: 'bool', wifi: 'string', ssid: 'string', ip: 'string', rssi: 'int', url: 'string', dev: 'string',
-    key_set: 'bool', pass_set: 'bool', tls_ca: 'bool', pending: 'uint', dropped: 'uint', ok: 'uint', fail: 'uint',
-    'since_ok_ms?': 'uint', err: 'string', poll_ms: 'uint', time: 'bool',
+  ble: {
+    name: 'string', addr: 'string', conn: 'bool', sub: 'bool', mtu: 'uint', pass_set: 'bool', authed: 'bool',
+    lock_ms: 'uint', enc: 'uint', connects: 'uint', tx_q: 'uint', tx_drop: 'uint', rx_lost: 'uint', rx_bad: 'uint',
+    rx_big: 'uint', notify_err: 'uint',
   },
+  auth: { salt: 'hex', iter: 'uint', nonce: 'hex' },
 };
 
 function checkKind(value: unknown, kind: FieldKind): boolean {
@@ -50,6 +51,8 @@ function checkKind(value: unknown, kind: FieldKind): boolean {
       return value === 0 || value === 1;
     case 'state':
       return typeof value === 'string' && STATES.has(value);
+    case 'hex':
+      return typeof value === 'string' && value.length > 0 && value.length <= 128 && /^(?:[0-9a-f]{2})+$/.test(value);
   }
 }
 

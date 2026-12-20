@@ -1,17 +1,18 @@
 // Builds the dashboard for the static Astro website (sfuracerbot.ca) and,
 // optionally, copies it into the Astro project's public/ folder.
 //
-//   npm run build:astro -- --site ../../website --path /lap-timer/ --api /lap-timer/api/v1 --timer lt-01
+//   npm run build:astro -- --site ../../website --path /lap-timer/
 //
 //   --path   URL path the dashboard is served from (default /lap-timer/)
-//   --api    API base the browser calls (default <path>api/v1, same origin)
-//   --timer  timer id offered by default (optional)
 //   --site   Astro project root; output goes to <site>/public<path>. Without
 //            it, the build is left in dashboard/dist-astro/ to copy by hand
 //            or from CI.
 //
 // The dashboard is a single static page plus hashed assets, with no client
 // router, so Astro serves it from public/ unchanged (no Astro rewrite needed).
+// It needs no backend: it talks to the timer over Web Bluetooth or Web
+// Serial and keeps history in the browser. The build is checked for network
+// calls (scripts/check-no-backend.mjs) before it is copied anywhere.
 // The script never overwrites a folder it did not create: it writes a
 // marker file and refuses a non-empty target without that marker.
 
@@ -33,8 +34,12 @@ if (!/^\/([a-z0-9][a-z0-9-]*\/)+$/.test(basePath)) {
   console.error(`--path must look like /lap-timer/ (lowercase, leading and trailing slash); got "${basePath}"`);
   process.exit(2);
 }
-const apiBase = arg('api', `${basePath}api/v1`);
-const timerId = arg('timer', '');
+for (const retired of ['api', 'timer']) {
+  if (process.argv.includes(`--${retired}`)) {
+    console.error(`--${retired} is no longer used: the dashboard has no backend (Bluetooth/USB only).`);
+    process.exit(2);
+  }
+}
 const site = arg('site', '');
 
 let commit = 'unknown';
@@ -45,17 +50,21 @@ try {
 }
 
 process.env.BASE_PATH = basePath;
-process.env.VITE_API_BASE = apiBase;
-if (timerId) process.env.VITE_TIMER_ID = timerId;
 
 const outDir = join(dashboardDir, 'dist-astro');
 const { build } = await import('vite');
 await build({ root: dashboardDir, base: basePath, logLevel: 'warn', build: { outDir, emptyOutDir: true } });
 writeFileSync(
   join(outDir, MARKER),
-  JSON.stringify({ app: 'racerbot-lap-timer', commit, basePath, apiBase, builtAt: new Date().toISOString() }, null, 2) + '\n',
+  JSON.stringify({ app: 'racerbot-lap-timer', commit, basePath, transport: 'web-bluetooth+web-serial', builtAt: new Date().toISOString() }, null, 2) + '\n',
 );
-console.log(`Built dashboard for ${basePath} (API ${apiBase}, commit ${commit}) -> ${outDir}`);
+const { checkNoBackend } = await import('./check-no-backend.mjs');
+const problems = checkNoBackend(outDir);
+if (problems.length) {
+  console.error(`The build makes network requests, but the dashboard must not need a backend:\n  ${problems.join('\n  ')}`);
+  process.exit(1);
+}
+console.log(`Built dashboard for ${basePath} (commit ${commit}, no backend calls) -> ${outDir}`);
 
 if (site) {
   const siteRoot = resolve(site);

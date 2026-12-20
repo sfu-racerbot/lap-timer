@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { SimPanel } from '../components/SimPanel';
 import { Button, Panel } from '../components/ui';
-import { NetPanel } from '../components/NetPanel';
+import { BlePanel } from '../components/BluetoothPanels';
 import { sensorPinLabel } from '../components/RacePanels';
 import { formatDuration } from '../engine/format';
 import { useController, useFrameClock, useSnapshot } from '../store/useController';
@@ -50,7 +50,7 @@ export function DiagnosticsView() {
           </div>
         )}
 
-        {link.device?.net === 1 && <NetPanel />}
+        {link.device?.ble === 1 && <BlePanel />}
 
         <Panel title="Sensor" right={<span className="text-xs text-mute">{connected ? 'diagnostic stream 5 Hz' : 'not connected'}</span>}>
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">

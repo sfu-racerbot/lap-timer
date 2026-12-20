@@ -26,12 +26,12 @@ A race is a **name** plus a **format**. Each heat is a session started with that
 
 | Timer | Finish detection |
 |---|---|
-| **ESP32** | On the device (`lib/LapCore/src/RaceCore.cpp`) at the finishing crossing's interrupt timestamp. The device sends `finish` and then stops the session itself, so later crossings are not counted, even if the network is down at that moment. |
+| **ESP32** | On the device (`lib/LapCore/src/RaceCore.cpp`) at the finishing crossing's interrupt timestamp. The device sends `finish` and then stops the session itself, so later crossings are not counted, even if no dashboard is connected at that moment. |
 | **UNO** (fallback) | In the dashboard, using the same rule (`dashboard/src/race/race.ts → detectFinish`) on the device's lap times. The dashboard then sends `stop`. Lap times are equally precise. Crossings between the finish and the stop arriving are ignored in the result. |
 
 Both implementations are tested against the same cases (`firmware/test/test_racecore`, `dashboard/tests/race.test.ts`).
 
-Results appear in **History** (standings table under the selected heat) and from the backend at `GET /api/v1/timers/:id/races`.
+Results appear in **History** (standings table under the selected heat). History is kept in the browser that recorded the heats, so run all heats of a race from the same browser, or export CSVs.
 
 ## Questions for Bryan (format not yet confirmed)
 

@@ -24,9 +24,6 @@ export function HistoryView() {
         title="Sessions"
         right={
           <div className="flex gap-1">
-            <Button variant="ghost" className="!px-2 !py-1" onClick={() => void c.importServerHistory()} title="Copy sessions stored by the website backend into this browser">
-              Import from server
-            </Button>
             <Button variant="ghost" className="!px-2 !py-1" onClick={() => c.addExampleSession()}>+ Example</Button>
             <Button variant="ghost" className="!px-2 !py-1" onClick={() => downloadCsv(sessions)} disabled={!sessions.some((s) => s.laps.length)}>
               Export all

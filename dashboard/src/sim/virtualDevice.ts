@@ -1,6 +1,6 @@
 // Simulated lap timer: emulates firmware/src/main.cpp (or, with
-// board: 'esp32', firmware/src/esp32/main_esp32.cpp) on top of the LapCore
-// port. It speaks the same newline-delimited JSON protocol, so the dashboard
+// board: 'esp32', firmware/src/esp32/main_esp32.cpp, including its Bluetooth
+// commands and race-control passcode) on top of the LapCore port. It speaks the same newline-delimited JSON protocol, so the dashboard
 // processes its output through the identical parser and engine.
 //
 // Physical model: a virtual receiver that outputs LOW while the beam is
@@ -9,7 +9,13 @@
 // configured polarity would on real hardware.
 
 import type { Bit, DeviceConfig } from '../protocol/types';
+import { authMac, bytesToHex, deriveAuthKey, equalConstantTime, passcodeProblem } from '../transport/bleAuth';
 import { HISTORY, LapCore, type CoreEvent } from './lapCore';
+
+/** Which link a command arrived on (ESP32: race control over Bluetooth needs the passcode). */
+export type LinkOrigin = 'usb' | 'ble';
+const CONTROL_COMMANDS = new Set(['start', 'stop', 'reset', 'set_config', 'diag', 'clear_counters']);
+const SIM_AUTH_ITERATIONS = 10000;
 
 export interface SimClock {
   now(): number; // monotonic ms
@@ -90,9 +96,32 @@ export class VirtualDevice {
       /** Boot counter source. Real firmware persists it (EEPROM/NVS) so every
        * boot gets a new id; a long-running simulator must do the same. */
       nextBoot?: () => number;
+      /** ESP32: race-control passcode already set (as if ble_pass had been sent over USB). */
+      blePasscode?: string;
     } = {},
   ) {
+    if (opts.blePasscode) this.setPasscode(opts.blePasscode);
     this.powerOn();
+  }
+
+  // ESP32 Bluetooth state (mirrors main_esp32.cpp). The passcode survives
+  // resets, as it does in NVS.
+  private auth: { salt: string; key: Promise<CryptoKey> } | null = null;
+  private bleAuthed = false;
+  private bleNonce: string | null = null;
+  private authFailures = 0;
+  bleConnected = false;
+
+  private setPasscode(pass: string): void {
+    const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+    this.auth = { salt, key: deriveAuthKey(pass, salt, SIM_AUTH_ITERATIONS) };
+  }
+
+  /** The simulated radio link opened or closed: authorisation is per connection. */
+  setBleConnected(on: boolean): void {
+    this.bleConnected = on;
+    this.bleAuthed = false;
+    this.bleNonce = null;
   }
 
   private get random(): () => number {
@@ -326,7 +355,7 @@ export class VirtualDevice {
       board: this.isEsp32 ? 'esp32-simulated' : 'simulated',
       res_us: this.isEsp32 ? 1 : 4,
       hist: HISTORY,
-      ...(this.isEsp32 ? { race: 1, net: 1 } : {}),
+      ...(this.isEsp32 ? { race: 1, ble: 1 } : {}),
     });
   }
 
@@ -372,9 +401,14 @@ export class VirtualDevice {
 
   // ------------------------------------------------------------- serial input
 
-  /** Bytes written by the dashboard. Dropped while the bootloader runs. */
-  receive(text: string): void {
+  /** Bytes written by the dashboard over USB. Dropped while the bootloader runs. */
+  receive(text: string, origin: LinkOrigin = 'usb'): void {
     if (this.booting) return;
+    if (origin === 'ble') {
+      // Bluetooth delivers whole, already reassembled messages.
+      for (const line of text.split('\n')) if (line.trim()) this.handleLine(line, 'ble');
+      return;
+    }
     for (const ch of text) {
       if (ch === '\n') {
         if (this.rxDiscard) {
@@ -395,7 +429,7 @@ export class VirtualDevice {
     }
   }
 
-  private handleLine(line: string): void {
+  private handleLine(line: string, origin: LinkOrigin = 'usb'): void {
     let obj: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(line);
@@ -413,6 +447,11 @@ export class VirtualDevice {
     const id = typeof obj.id === 'number' ? obj.id : 0;
     const uint = (k: string) => (typeof obj[k] === 'number' && Number.isInteger(obj[k]) ? (obj[k] as number) : undefined);
     const active = this.core.state === 'armed' || this.core.state === 'running';
+
+    if (this.isEsp32 && origin === 'ble' && CONTROL_COMMANDS.has(cmd) && !this.bleAuthed) {
+      this.ack(id, cmd, false, this.auth ? 'auth_required' : 'auth_unset');
+      return;
+    }
 
     switch (cmd) {
       case 'hello':
@@ -516,8 +555,95 @@ export class VirtualDevice {
         this.ack(id, cmd, true);
         break;
       }
+      case 'ble_status':
+      case 'auth_begin':
+      case 'auth':
+      case 'ble_pass':
+      case 'ble_clear':
+        if (!this.isEsp32) this.ack(id, cmd, false, 'unknown_cmd');
+        else this.handleBle(cmd, obj, id, origin, active);
+        break;
       default:
         this.ack(id, cmd, false, 'unknown_cmd');
+    }
+  }
+
+  private sendBleStatus(): void {
+    this.emit('ble', {
+      name: 'RB-LapTimer-51A0',
+      addr: '24:6f:28:00:51:a0',
+      conn: this.bleConnected,
+      sub: this.bleConnected,
+      mtu: this.bleConnected ? 23 : 0,
+      pass_set: !!this.auth,
+      authed: this.bleAuthed,
+      lock_ms: 0,
+      enc: 0,
+      connects: 0,
+      tx_q: 0,
+      tx_drop: 0,
+      rx_lost: 0,
+      rx_bad: 0,
+      rx_big: 0,
+      notify_err: 0,
+    });
+  }
+
+  private handleBle(cmd: string, obj: Record<string, unknown>, id: number, origin: LinkOrigin, active: boolean): void {
+    switch (cmd) {
+      case 'ble_status':
+        this.sendBleStatus();
+        this.ack(id, cmd, true);
+        return;
+      case 'auth_begin': {
+        if (origin !== 'ble') return this.ack(id, cmd, false, 'not_needed');
+        if (!this.auth) return this.ack(id, cmd, false, 'auth_unset');
+        if (this.authFailures > 5) return this.ack(id, cmd, false, 'locked');
+        this.bleNonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+        this.emit('auth', { salt: this.auth.salt, iter: SIM_AUTH_ITERATIONS, nonce: this.bleNonce });
+        this.ack(id, cmd, true);
+        return;
+      }
+      case 'auth': {
+        if (origin !== 'ble') return this.ack(id, cmd, false, 'not_needed');
+        if (typeof obj.mac !== 'string') return this.ack(id, cmd, false, 'bad_value');
+        const nonce = this.bleNonce;
+        const auth = this.auth;
+        if (!nonce || !auth) return this.ack(id, cmd, false, 'no_challenge');
+        this.bleNonce = null; // single use
+        const mac = obj.mac;
+        void auth.key
+          .then((key) => authMac(key, nonce))
+          .then((expect) => {
+            if (equalConstantTime(expect, mac)) {
+              this.bleAuthed = true;
+              this.authFailures = 0;
+              this.ack(id, cmd, true);
+            } else {
+              this.authFailures++;
+              this.ack(id, cmd, false, 'auth_failed');
+            }
+          });
+        return;
+      }
+      case 'ble_pass': {
+        if (origin !== 'usb') return this.ack(id, cmd, false, 'forbidden');
+        if (active) return this.ack(id, cmd, false, 'busy');
+        if (typeof obj.pass !== 'string' || passcodeProblem(obj.pass)) return this.ack(id, cmd, false, 'bad_value');
+        this.setPasscode(obj.pass);
+        this.bleAuthed = false;
+        this.authFailures = 0;
+        this.ack(id, cmd, true);
+        this.sendBleStatus();
+        return;
+      }
+      case 'ble_clear':
+        if (origin !== 'usb') return this.ack(id, cmd, false, 'forbidden');
+        this.auth = null;
+        this.bleAuthed = false;
+        this.ack(id, cmd, true);
+        this.sendBleStatus();
+        return;
     }
   }
 }

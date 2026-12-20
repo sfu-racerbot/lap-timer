@@ -2,56 +2,56 @@
 //
 // Timing is identical to the UNO build: the sensor ISR only timestamps edges,
 // and the shared LapCore library does debouncing, polarity, the minimum lap
-// interval and lap counting from those timestamps. Network delays therefore
-// never affect a measured time.
+// interval and lap counting from those timestamps. The links never affect a
+// measured time: every lap time, start and finish is decided here.
 //
-//   core 1  Arduino loop(): edge processing, USB serial protocol, commands
-//   core 0  net task:       Wi-Fi station, signed HTTP(S) sync with the
-//                           backend, outbox delivery, command polling
+//   ISR (IRAM)          timestamps receiver edges with the 1 us esp_timer
+//   loop() (core 1)     edge processing, race completion, USB serial and
+//                       Bluetooth LE protocol, command handling
+//   NimBLE host (core 0) radio; its callbacks only post to a queue
 //
-// USB serial speaks exactly the UNO protocol (docs/SERIAL_PROTOCOL.md) plus
-// the ESP32 additions (race fields, finish, net_* commands), so the existing
-// dashboard works over USB as a diagnostic and fallback link. The network
-// contract is docs/NETWORK_API.md.
+// Two links speak the same newline-delimited JSON protocol
+// (docs/SERIAL_PROTOCOL.md):
+//   USB serial   115200 baud, exactly as on the UNO (fallback and setup)
+//   Bluetooth LE GATT service with a write (commands) and a notify (events)
+//                characteristic; messages are split into frames that fit the
+//                negotiated ATT payload, 20 bytes by default
+//                (docs/BLUETOOTH_PROTOCOL.md)
+// Events (laps, state, heartbeats...) go to both links; replies (acks, sync
+// replays, status...) go only to the link that sent the command. Each link
+// has its own message sequence numbers.
 
 #include <Arduino.h>
-#include <HTTPClient.h>
+#include <NimBLEDevice.h>
 #include <Preferences.h>
-#include <WiFi.h>
-#include <WiFiClientSecure.h>
 #include <driver/gpio.h>
 #include <esp_random.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
-#include <freertos/semphr.h>
 #include <soc/gpio_struct.h>
 #include <string.h>
-#include <time.h>
 
+#include "BleAuth.h"
+#include "BleFraming.h"
 #include "CommandParser.h"
 #include "Esp32Config.h"
+#include "JsonWriter.h"
 #include "LapCore.h"
-#include "NetProtocol.h"
-#include "Outbox.h"
-#include "Sha256.h"
 #include "RaceCore.h"
-
-#if __has_include("RootCA.h")
-#include "RootCA.h"  // defines ROOT_CA_PEM; see include/RootCA.example.h
-#define HAVE_ROOT_CA 1
-#else
-#define HAVE_ROOT_CA 0
-#endif
+#include "Sha256.h"
+#include "TxQueue.h"
 
 static_assert(SENSOR_PIN >= 0 && SENSOR_PIN <= 39, "SENSOR_PIN must be a GPIO number 0-39");
 static_assert(!(SENSOR_PIN >= 6 && SENSOR_PIN <= 11), "GPIO 6-11 are connected to the SPI flash");
 static_assert(SENSOR_PIN != 0 && SENSOR_PIN != 2 && SENSOR_PIN != 5 && SENSOR_PIN != 12 && SENSOR_PIN != 15,
               "Strapping pins (0, 2, 5, 12, 15) can stop the board from booting; choose another GPIO");
 static_assert((EDGE_RING_SIZE & (EDGE_RING_SIZE - 1)) == 0, "EDGE_RING_SIZE must be a power of two");
+static_assert(BLE_FRAME_MAX >= 20 && BLE_FRAME_MAX <= 244, "BLE_FRAME_MAX must be 20-244");
 
 using namespace lapcore;
-using namespace netcore;
+using namespace blecore;
 
 // ===========================================================================
 // Persistent settings (NVS)
@@ -64,23 +64,19 @@ struct Settings {
   uint32_t blockWarnMs;
 };
 
-struct NetSettings {
-  bool on;
-  char ssid[33];
-  char pass[65];
-  char url[161];  // base URL, e.g. https://example.org/lap-timer or http://192.168.1.20:8787
-  char dev[33];   // device id registered with the backend
-  char key[97];   // shared HMAC secret (recommend 64 hex chars)
+// Race-control passcode, stored only as a salted PBKDF2 key.
+struct AuthSettings {
+  bool set;
+  uint32_t iterations;
+  uint8_t salt[kAuthSaltLen];
+  uint8_t key[kAuthKeyLen];
 };
 
 static const uint8_t kSettingsVersion = 1;
 static Settings settings;
-static NetSettings netCfg;  // guarded by netMutex
-static uint32_t netCfgVersion = 0;
+static AuthSettings auth;
 static uint32_t bootId = 0;
-
-static Preferences prefs;
-static SemaphoreHandle_t nvsMutex;  // Preferences is not re-entrant across tasks
+static Preferences prefs;  // used from loop() only
 
 static void defaultSettings(Settings& s) {
   s.blockedLevel = DEFAULT_BLOCKED_LEVEL;
@@ -97,7 +93,6 @@ static bool settingsValid(const Settings& s) {
 
 static void loadSettings() {
   defaultSettings(settings);
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
   prefs.begin("rbtimer", true);
   Settings s;
   if (prefs.getUChar("ver", 0) == kSettingsVersion && prefs.getBytes("cfg", &s, sizeof(s)) == sizeof(s) &&
@@ -105,52 +100,43 @@ static void loadSettings() {
     settings = s;
   }
   prefs.end();
-  xSemaphoreGive(nvsMutex);
 }
 
 static void saveSettings() {
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
   prefs.begin("rbtimer", false);
   prefs.putUChar("ver", kSettingsVersion);
   prefs.putBytes("cfg", &settings, sizeof(settings));
   prefs.end();
-  xSemaphoreGive(nvsMutex);
 }
 
 static void bumpBootCounter() {
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
   prefs.begin("rbsys", false);
   bootId = prefs.getULong("boot", 0) + 1;
   prefs.putULong("boot", bootId);
   prefs.end();
-  xSemaphoreGive(nvsMutex);
 }
 
-static void loadNetSettings() {
-  memset(&netCfg, 0, sizeof(netCfg));
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  prefs.begin("rbnet", true);
-  netCfg.on = prefs.getBool("on", false);
-  prefs.getString("ssid", netCfg.ssid, sizeof(netCfg.ssid));
-  prefs.getString("pass", netCfg.pass, sizeof(netCfg.pass));
-  prefs.getString("url", netCfg.url, sizeof(netCfg.url));
-  prefs.getString("dev", netCfg.dev, sizeof(netCfg.dev));
-  prefs.getString("key", netCfg.key, sizeof(netCfg.key));
+static void loadAuth() {
+  memset(&auth, 0, sizeof(auth));
+  prefs.begin("rbble", true);
+  auth.iterations = prefs.getULong("iter", 0);
+  bool ok = auth.iterations > 0 && prefs.getBytes("salt", auth.salt, sizeof(auth.salt)) == sizeof(auth.salt) &&
+            prefs.getBytes("key", auth.key, sizeof(auth.key)) == sizeof(auth.key);
   prefs.end();
-  xSemaphoreGive(nvsMutex);
+  if (!ok) memset(&auth, 0, sizeof(auth));
+  auth.set = ok;
 }
 
-static void saveNetSettings(const NetSettings& n) {
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  prefs.begin("rbnet", false);
-  prefs.putBool("on", n.on);
-  prefs.putString("ssid", n.ssid);
-  prefs.putString("pass", n.pass);
-  prefs.putString("url", n.url);
-  prefs.putString("dev", n.dev);
-  prefs.putString("key", n.key);
+static void saveAuth() {
+  prefs.begin("rbble", false);
+  if (auth.set) {
+    prefs.putULong("iter", auth.iterations);
+    prefs.putBytes("salt", auth.salt, sizeof(auth.salt));
+    prefs.putBytes("key", auth.key, sizeof(auth.key));
+  } else {
+    prefs.clear();
+  }
   prefs.end();
-  xSemaphoreGive(nvsMutex);
 }
 
 // ===========================================================================
@@ -210,75 +196,136 @@ static bool popEdge(EdgeRecord& out) {
 }
 
 // ===========================================================================
-// Shared state between the timing loop (core 1) and the net task (core 0)
+// Bluetooth LE link state. Owned by loop(); the NimBLE host task (core 0)
+// only posts BleEvents to bleQueue, so no state is shared between tasks.
 
-static OutEvent outboxStore[OUTBOX_CAPACITY];
-static Outbox outbox(outboxStore, OUTBOX_CAPACITY);
-static SemaphoreHandle_t outboxMutex;
-static volatile bool outboxDirty = false;
+enum class BleEventKind : uint8_t { Connect, Disconnect, Subscribe, Mtu, Frame };
 
-static SemaphoreHandle_t netMutex;  // guards netCfg, netStatus, statusJson
-
-struct NetStatus {
-  char wifi[14];  // off, unconfigured, connecting, connected, no_tls_ca
-  char ip[16];
-  int32_t rssi;
-  uint32_t syncOk;
-  uint32_t syncFail;
-  uint32_t lastOkMs;
-  char lastErr[28];
-  uint32_t pollMs;
-  bool timeKnown;
+struct BleEvent {
+  BleEventKind kind;
+  uint16_t conn;
+  uint16_t len;  // frame length, MTU, or subscription bits
+  uint8_t data[BLE_FRAME_MAX];
 };
-static NetStatus netStatus;
 
-// Status snapshot, pre-rendered by the timing loop for the net task.
-static char statusJson[512];
-
-struct NetCommand {
-  char line[CMD_LINE_MAX];
+struct BleLink {
+  bool connected;
+  bool subscribed;
+  uint16_t conn;
+  uint16_t mtu;
+  bool authed;        // this connection may send race-control commands
+  bool challenge;     // nonce issued and not yet used
+  char nonce[2 * kAuthNonceLen + 1];
 };
-static QueueHandle_t netCmdQueue;
 
-static void pushEvent(const OutEvent& ev) {
-  xSemaphoreTake(outboxMutex, portMAX_DELAY);
-  outbox.push(ev);
-  outboxDirty = true;
-  xSemaphoreGive(outboxMutex);
+static QueueHandle_t bleQueue;
+static volatile uint32_t bleQueueFull = 0;  // events the host task could not post
+static BleLink ble;
+static char bleName[24];
+static uint16_t bleTxHandle = 0;
+static uint32_t bleConnects = 0;
+static uint32_t bleNotifyErrors = 0;
+
+static uint8_t bleTxStore[BLE_TX_QUEUE_BYTES];
+static TxQueue bleTx(bleTxStore, sizeof(bleTxStore));
+static uint8_t bleTxMsg[CMD_LINE_MAX > 512 ? CMD_LINE_MAX : 512];  // message being sent
+static size_t bleTxLen = 0;
+static size_t bleTxOffset = 0;
+static FrameEncoder bleEncoder;
+
+static char bleRxBuf[CMD_LINE_MAX];
+static FrameAssembler bleRx(bleRxBuf, sizeof(bleRxBuf));
+static AuthLimiter authLimiter;
+
+static void postBleEvent(BleEventKind kind, uint16_t conn, uint16_t len, const uint8_t* data) {
+  static BleEvent ev;  // host task only; copied into the queue
+  ev.kind = kind;
+  ev.conn = conn;
+  ev.len = len;
+  if (data) memcpy(ev.data, data, len);
+  if (xQueueSend(bleQueue, &ev, 0) != pdTRUE) bleQueueFull = bleQueueFull + 1;
 }
 
-static OutEvent blankEvent(OutType type) {
-  OutEvent e;
-  memset(&e, 0, sizeof(e));
-  e.type = type;
-  return e;
-}
+class ServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer*, ble_gap_conn_desc* desc) override {
+    postBleEvent(BleEventKind::Connect, desc->conn_handle, 0, nullptr);
+  }
+  void onDisconnect(NimBLEServer*, ble_gap_conn_desc* desc) override {
+    postBleEvent(BleEventKind::Disconnect, desc->conn_handle, 0, nullptr);
+  }
+  void onMTUChange(uint16_t mtu, ble_gap_conn_desc* desc) override {
+    postBleEvent(BleEventKind::Mtu, desc->conn_handle, mtu, nullptr);
+  }
+};
+
+class RxCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, ble_gap_conn_desc* desc) override {
+    NimBLEAttValue v = c->getValue();
+    size_t n = v.length();
+    if (n > BLE_FRAME_MAX) n = 0;  // never truncate: an empty frame counts as malformed
+    postBleEvent(BleEventKind::Frame, desc->conn_handle, (uint16_t)n, v.data());
+  }
+};
+
+class TxCallbacks : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic*, ble_gap_conn_desc* desc, uint16_t subValue) override {
+    postBleEvent(BleEventKind::Subscribe, desc->conn_handle, subValue, nullptr);
+  }
+};
+
+static ServerCallbacks serverCallbacks;
+static RxCallbacks rxCallbacks;
+static TxCallbacks txCallbacks;
 
 // ===========================================================================
-// Serial output. Each message is rendered into a buffer and written whole.
+// Output. Each message is rendered once into outBuf, then written to every
+// link it is meant for with that link's own sequence number inserted after
+// "type", so it reads {"type":"lap","seq":12,...} as on the UNO.
 
-static uint32_t txSeq = 0;
+enum : uint8_t { LINK_SERIAL = 1, LINK_BLE = 2, LINK_ALL = 3 };
+static uint8_t replyLinks = LINK_SERIAL;  // link of the command being handled
+static uint32_t seqSerial = 0;
+static uint32_t seqBle = 0;
 static bool diagMode = false;
 static uint32_t overflowCount = 0;
 static char outBuf[384];
-
-enum class Origin : uint8_t { Serial, Net };
-static Origin origin = Origin::Serial;  // source of the command being handled
+static size_t outTypeEnd = 0;
+static char bleMsgBuf[sizeof(outBuf) + 24];
 
 static JsonWriter beginMsg(const char* type) {
   JsonWriter w(outBuf, sizeof(outBuf));
   w.beginObject();
   w.str("type", type);
-  w.u32("seq", ++txSeq);
+  outTypeEnd = w.length();
   return w;
 }
 
-static void endMsg(JsonWriter& w) {
+static void emit(JsonWriter& w, uint8_t links) {
   w.endObject();
-  if (!w.ok()) return;  // never emit a truncated line
-  Serial.write((const uint8_t*)w.c_str(), w.length());
-  Serial.write('\n');
+  if (!w.ok()) return;  // never emit a truncated message
+  const char* s = w.c_str();
+  size_t len = w.length();
+  char seqText[24];
+  if (links & LINK_SERIAL) {
+    int n = snprintf(seqText, sizeof(seqText), ",\"seq\":%lu", (unsigned long)++seqSerial);
+    Serial.write((const uint8_t*)s, outTypeEnd);
+    Serial.write((const uint8_t*)seqText, n);
+    Serial.write((const uint8_t*)s + outTypeEnd, len - outTypeEnd);
+    Serial.write('\n');
+  }
+  if ((links & LINK_BLE) && ble.connected && ble.subscribed) {
+    // The sequence number is used even if the queue is full, so the
+    // dashboard sees the gap and resynchronises.
+    int n = snprintf(seqText, sizeof(seqText), ",\"seq\":%lu", (unsigned long)++seqBle);
+    memcpy(bleMsgBuf, s, outTypeEnd);
+    memcpy(bleMsgBuf + outTypeEnd, seqText, n);
+    memcpy(bleMsgBuf + outTypeEnd + n, s + outTypeEnd, len - outTypeEnd);
+    bleTx.push(bleMsgBuf, len + n);
+  }
 }
+
+static void endMsg(JsonWriter& w) { emit(w, LINK_ALL); }        // events: every link
+static void endReply(JsonWriter& w) { emit(w, replyLinks); }    // replies: the asking link
 
 static LapTimer timer;
 static RaceTracker race;
@@ -291,47 +338,23 @@ static void sendLap(uint32_t lap, uint64_t t, uint64_t dur, bool replay) {
   w.u32("lap", lap);
   w.u64("t", t);
   w.u64("us", dur);
-  if (replay) w.boolean("replay", true);
-  endMsg(w);
-}
-
-static void queueLap(uint32_t lap, uint64_t t, uint64_t dur, bool replay) {
-  OutEvent e = blankEvent(OutType::Lap);
-  e.sid = timer.sessionId();
-  e.lap = lap;
-  e.t = t;
-  e.us = dur;
-  e.flag = replay ? 1 : 0;
-  pushEvent(e);
+  if (replay) {
+    w.boolean("replay", true);
+    endReply(w);
+  } else {
+    endMsg(w);
+  }
 }
 
 static void finishHeat(const FinishInfo& f) {
-  const char* why = finishReasonName(f.reason);
   JsonWriter w = beginMsg("finish");
   w.u32("sid", timer.sessionId());
   w.u32("laps", f.laps);
   w.u64("t", f.t);
   w.u64("us", f.totalUs);
-  w.str("why", why);
+  w.str("why", finishReasonName(f.reason));
   endMsg(w);
-  OutEvent e = blankEvent(OutType::Finish);
-  e.sid = timer.sessionId();
-  e.lap = f.laps;
-  e.t = f.t;
-  e.us = f.totalUs;
-  strncpy(e.code, why, sizeof(e.code) - 1);
-  pushEvent(e);
   timer.stop();  // decided on the device, from the finishing crossing
-}
-
-static void queueWarn(const char* code, bool hasT, uint64_t t, bool hasMs, uint64_t ms) {
-  OutEvent e = blankEvent(OutType::Warn);
-  strncpy(e.code, code, sizeof(e.code) - 1);
-  e.hasT = hasT;
-  e.t = t;
-  e.hasMs = hasMs;
-  e.us = ms;
-  pushEvent(e);
 }
 
 static void onTimerEvent(const Event& ev, void*) {
@@ -341,12 +364,6 @@ static void onTimerEvent(const Event& ev, void*) {
       w.u32("b", ev.blocked ? 1 : 0);
       w.u64("t", ev.t);
       endMsg(w);
-      if (diagMode) {
-        OutEvent e = blankEvent(OutType::Beam);
-        e.flag = ev.blocked ? 1 : 0;
-        e.t = ev.t;
-        pushEvent(e);
-      }
       break;
     }
     case EventType::FirstCrossing: {
@@ -355,15 +372,10 @@ static void onTimerEvent(const Event& ev, void*) {
       w.u32("sid", timer.sessionId());
       w.u64("t", ev.t);
       endMsg(w);
-      OutEvent e = blankEvent(OutType::First);
-      e.sid = timer.sessionId();
-      e.t = ev.t;
-      pushEvent(e);
       break;
     }
     case EventType::Lap: {
       sendLap(ev.lap, ev.t, ev.value, false);
-      queueLap(ev.lap, ev.t, ev.value, false);
       FinishInfo f;
       if (race.onLap(ev.lap, ev.t, f)) finishHeat(f);
       break;
@@ -376,12 +388,6 @@ static void onTimerEvent(const Event& ev, void*) {
       w.u64("us", ev.value);
       w.str("why", "min_lap");
       endMsg(w);
-      OutEvent e = blankEvent(OutType::Reject);
-      e.sid = timer.sessionId();
-      e.lap = ev.lap;
-      e.t = ev.t;
-      e.us = ev.value;
-      pushEvent(e);
       break;
     }
     case EventType::Noise: {
@@ -406,7 +412,6 @@ static void onTimerEvent(const Event& ev, void*) {
       w.u64("t", ev.t);
       w.u32("ms", (uint32_t)(ev.value / 1000));
       endMsg(w);
-      queueWarn("beam_blocked", true, ev.t, true, ev.value / 1000);
       break;
     }
     case EventType::BlockedClear: {
@@ -414,7 +419,6 @@ static void onTimerEvent(const Event& ev, void*) {
       w.str("code", "beam_restored");
       w.u64("t", ev.t);
       endMsg(w);
-      queueWarn("beam_restored", true, ev.t, false, 0);
       break;
     }
     case EventType::StateChanged: {
@@ -424,18 +428,12 @@ static void onTimerEvent(const Event& ev, void*) {
       w.u32("laps", timer.lapCount());
       w.u64("t", ev.t);
       endMsg(w);
-      OutEvent e = blankEvent(OutType::State);
-      e.flag = (uint8_t)timer.state();
-      e.sid = timer.sessionId();
-      e.lap = timer.lapCount();
-      e.t = ev.t;
-      pushEvent(e);
       break;
     }
   }
 }
 
-static void sendHello() {
+static void sendHello(uint8_t links) {
   JsonWriter w = beginMsg("hello");
   w.str("dev", DEVICE_NAME);
   w.str("fw", FW_VERSION);
@@ -445,26 +443,36 @@ static void sendHello() {
   w.u32("res_us", 1);
   w.u32("hist", LapTimer::kHistory);
   w.u32("race", 1);  // device-side race completion supported
-  w.u32("net", 1);   // net_* commands supported
-  endMsg(w);
+  w.u32("ble", 1);   // Bluetooth LE link and ble_* / auth commands supported
+  emit(w, links);
 }
 
-static void writeConfigFields(JsonWriter& w) {
+static void sendConfig(uint8_t links) {
+  JsonWriter w = beginMsg("cfg");
   w.u32("blocked_level", settings.blockedLevel);
   w.boolean("pullup", settings.pullup != 0);
   w.u32("debounce_us", settings.debounceUs);
   w.u32("min_lap_ms", settings.minLapMs);
   w.u32("block_warn_ms", settings.blockWarnMs);
+  emit(w, links);
 }
 
-static void sendConfig() {
-  JsonWriter w = beginMsg("cfg");
-  writeConfigFields(w);
+static void sendHeartbeat() {
+  JsonWriter w = beginMsg("hb");
+  w.u64("up", timer.now());
+  w.str("st", stateName(timer.state()));
+  w.u32("sid", timer.sessionId());
+  w.u32("laps", timer.lapCount());
+  w.u32("beam", timer.beamBlocked() ? 1 : 0);
+  w.u32("raw", readRaw());
+  w.boolean("warn", timer.blockWarning());
+  w.boolean("diag", diagMode);
   endMsg(w);
 }
 
-static void writeStatusFields(JsonWriter& w) {
+static void sendStatus(uint8_t links) {
   const Counters& c = timer.counters();
+  JsonWriter w = beginMsg("status");
   w.u64("up", timer.now());
   w.str("st", stateName(timer.state()));
   w.u32("sid", timer.sessionId());
@@ -483,92 +491,44 @@ static void writeStatusFields(JsonWriter& w) {
   w.u32("ovf", overflowCount);
   if (timer.hasCrossing()) w.u64("since_us", timer.now() - timer.lastCrossingTime());
   w.boolean("diag", diagMode);
-}
-
-static void sendHeartbeat() {
-  JsonWriter w = beginMsg("hb");
-  w.u64("up", timer.now());
-  w.str("st", stateName(timer.state()));
-  w.u32("sid", timer.sessionId());
-  w.u32("laps", timer.lapCount());
-  w.u32("beam", timer.beamBlocked() ? 1 : 0);
-  w.u32("raw", readRaw());
-  w.boolean("warn", timer.blockWarning());
-  w.boolean("diag", diagMode);
-  endMsg(w);
-}
-
-static void sendStatus() {
-  JsonWriter w = beginMsg("status");
-  writeStatusFields(w);
-  endMsg(w);
+  emit(w, links);
 }
 
 static void sendError(const char* code) {
-  if (origin == Origin::Net) {
-    OutEvent e = blankEvent(OutType::Err);
-    strncpy(e.code, code, sizeof(e.code) - 1);
-    pushEvent(e);
-    return;
-  }
   JsonWriter w = beginMsg("err");
   w.str("code", code);
-  endMsg(w);
+  endReply(w);
 }
 
 static void sendAck(uint32_t id, const char* cmd, bool ok, const char* err = nullptr) {
-  if (origin == Origin::Net) {
-    // Network commands are acknowledged through the outbox so the reply is
-    // delivered (and deduplicated) like every other event.
-    OutEvent e = blankEvent(OutType::Ack);
-    e.id = id;
-    e.flag = ok ? 1 : 0;
-    strncpy(e.code, cmd, sizeof(e.code) - 1);
-    if (err) strncpy(e.err, err, sizeof(e.err) - 1);
-    pushEvent(e);
-    return;
-  }
   JsonWriter w = beginMsg("ack");
   w.u32("id", id);
   w.str("cmd", cmd);
   w.boolean("ok", ok);
   if (err) w.str("err", err);
-  endMsg(w);
+  endReply(w);
 }
 
-static void sendNetStatus() {
-  NetStatus s;
-  NetSettings n;
-  xSemaphoreTake(netMutex, portMAX_DELAY);
-  s = netStatus;
-  n = netCfg;
-  xSemaphoreGive(netMutex);
-  uint16_t pending, dropped;
-  xSemaphoreTake(outboxMutex, portMAX_DELAY);
-  pending = outbox.size();
-  dropped = (uint16_t)outbox.dropped();
-  xSemaphoreGive(outboxMutex);
-
-  JsonWriter w = beginMsg("net");
-  w.boolean("on", n.on);
-  w.str("wifi", s.wifi);
-  w.str("ssid", n.ssid);
-  w.str("ip", s.ip);
-  w.i32("rssi", s.rssi);
-  w.str("url", n.url);
-  w.str("dev", n.dev);
-  w.boolean("key_set", n.key[0] != '\0');  // the key and password are never echoed
-  w.boolean("pass_set", n.pass[0] != '\0');
-  w.boolean("tls_ca", HAVE_ROOT_CA != 0);
-  w.u32("pending", pending);
-  w.u32("dropped", dropped);
-  w.u32("ok", s.syncOk);
-  w.u32("fail", s.syncFail);
-  if (s.lastOkMs) w.u32("since_ok_ms", millis() - s.lastOkMs);
-  w.str("err", s.lastErr);
-  w.u32("poll_ms", s.pollMs);
-  w.boolean("time", s.timeKnown);
-  endMsg(w);
+// Bluetooth link status. Never contains the passcode or key.
+static void sendBleStatus() {
+  JsonWriter w = beginMsg("ble");
+  w.str("name", bleName);
+  w.str("addr", NimBLEDevice::getAddress().toString().c_str());
+  w.boolean("conn", ble.connected);
+  w.boolean("sub", ble.subscribed);
+  w.u32("mtu", ble.connected ? ble.mtu : 0);
+  w.boolean("pass_set", auth.set);
+  w.boolean("authed", ble.authed);
+  w.u32("lock_ms", authLimiter.lockRemainingMs(millis()));
+  w.u32("enc", BLE_REQUIRE_ENCRYPTION);
+  w.u32("connects", bleConnects);
+  w.u32("tx_q", (uint32_t)bleTx.used());
+  w.u32("tx_drop", bleTx.dropped());
+  w.u32("rx_lost", bleRx.lostFrames());
+  w.u32("rx_bad", bleRx.malformed() + bleQueueFull);
+  w.u32("rx_big", bleRx.oversize());
+  w.u32("notify_err", bleNotifyErrors);
+  endReply(w);
 }
 
 // ===========================================================================
@@ -608,10 +568,24 @@ static void applySensorSettings() {
 }
 
 // ===========================================================================
-// Commands (USB serial and network share this handler)
+// Commands (USB serial and Bluetooth share this handler)
 
 static bool sessionActive() {
   return timer.state() == SessionState::Armed || timer.state() == SessionState::Running;
+}
+
+// Race control over Bluetooth needs an authorised connection. USB needs
+// physical access to the timer and is always allowed.
+static bool controlAllowed(uint32_t id, const char* cmd) {
+  if (replyLinks != LINK_BLE || ble.authed) return true;
+  sendAck(id, cmd, false, auth.set ? "auth_required" : "auth_unset");
+  return false;
+}
+
+static bool usbOnly(uint32_t id, const char* cmd) {
+  if (replyLinks == LINK_SERIAL) return true;
+  sendAck(id, cmd, false, "forbidden");
+  return false;
 }
 
 static void handleSetConfig(const char* line, uint32_t id, const char* cmd) {
@@ -646,7 +620,7 @@ static void handleSetConfig(const char* line, uint32_t id, const char* cmd) {
   settings = next;
   saveSettings();
   applySensorSettings();
-  sendConfig();
+  sendConfig(LINK_ALL);  // every connected dashboard shows the new settings
   sendAck(id, cmd, true);
 }
 
@@ -684,96 +658,115 @@ static void handleSync(const char* line, uint32_t id, const char* cmd) {
   if (from < 1) from = 1;
   uint32_t oldest = timer.oldestAvailableLap();
   if (from < oldest) {
-    if (origin == Origin::Net) {
-      OutEvent e = blankEvent(OutType::Err);
-      strncpy(e.code, "history_lost", sizeof(e.code) - 1);
-      e.hasT = 1;  // marks from/oldest as present
-      e.lap = from;
-      e.id = oldest;
-      pushEvent(e);
-    } else {
-      JsonWriter w = beginMsg("err");
-      w.str("code", "history_lost");
-      w.u32("from", from);
-      w.u32("oldest", oldest);
-      endMsg(w);
-    }
+    JsonWriter w = beginMsg("err");
+    w.str("code", "history_lost");
+    w.u32("from", from);
+    w.u32("oldest", oldest);
+    endReply(w);
     from = oldest;
   }
   uint64_t t, dur;
   for (uint32_t lap = from; lap <= timer.lapCount(); lap++) {
-    if (!timer.lapRecord(lap, t, dur)) continue;
-    if (origin == Origin::Net) queueLap(lap, t, dur, true);
-    else sendLap(lap, t, dur, true);
+    if (timer.lapRecord(lap, t, dur)) sendLap(lap, t, dur, true);
   }
   sendAck(id, cmd, true);
 }
 
-// net_config: any subset of ssid, pass, url, dev, key, on. Values are stored
-// in NVS. Strings cannot contain '"' or '\' (the command parser does not
-// support escapes). Only accepted over USB serial.
-static void handleNetConfig(const char* line, uint32_t id, const char* cmd) {
-  if (origin == Origin::Net) {
-    sendAck(id, cmd, false, "forbidden");
+// auth_begin: issue a single-use challenge for this Bluetooth connection.
+static void handleAuthBegin(uint32_t id, const char* cmd) {
+  if (replyLinks != LINK_BLE) {
+    sendAck(id, cmd, false, "not_needed");  // USB is always allowed
     return;
   }
-  NetSettings next;
-  xSemaphoreTake(netMutex, portMAX_DELAY);
-  next = netCfg;
-  xSemaphoreGive(netMutex);
-  char tmp[sizeof(next.url)];
-  bool bad = false;
-  bool b;
-  if (strstr(line, "\"ssid\"")) {
-    if (jsonGetString(line, "ssid", tmp, sizeof(next.ssid)) && tmp[0]) strcpy(next.ssid, tmp); else bad = true;
+  if (!auth.set) {
+    sendAck(id, cmd, false, "auth_unset");
+    return;
   }
-  if (strstr(line, "\"pass\"")) {
-    if (jsonGetString(line, "pass", tmp, sizeof(next.pass))) strcpy(next.pass, tmp); else bad = true;
+  if (authLimiter.locked(millis())) {
+    sendAck(id, cmd, false, "locked");
+    return;
   }
-  if (strstr(line, "\"url\"")) {
-    if (jsonGetString(line, "url", tmp, sizeof(next.url)) &&
-        (strncmp(tmp, "http://", 7) == 0 || strncmp(tmp, "https://", 8) == 0)) {
-      size_t n = strlen(tmp);
-      while (n > 0 && tmp[n - 1] == '/') tmp[--n] = '\0';  // base URL without trailing '/'
-      strcpy(next.url, tmp);
-    } else {
-      bad = true;
-    }
+  uint8_t nonce[kAuthNonceLen];
+  esp_fill_random(nonce, sizeof(nonce));
+  toHex(nonce, sizeof(nonce), ble.nonce);
+  ble.challenge = true;
+  char salt[2 * kAuthSaltLen + 1];
+  toHex(auth.salt, sizeof(auth.salt), salt);
+  JsonWriter w = beginMsg("auth");
+  w.str("salt", salt);
+  w.u32("iter", auth.iterations);
+  w.str("nonce", ble.nonce);
+  endReply(w);
+  sendAck(id, cmd, true);
+}
+
+// auth: {"mac":"<64 hex>"} answers the challenge.
+static void handleAuth(const char* line, uint32_t id, const char* cmd) {
+  if (replyLinks != LINK_BLE) {
+    sendAck(id, cmd, false, "not_needed");
+    return;
   }
-  if (strstr(line, "\"dev\"")) {
-    if (jsonGetString(line, "dev", tmp, sizeof(next.dev)) && tmp[0]) strcpy(next.dev, tmp); else bad = true;
-  }
-  if (strstr(line, "\"key\"")) {
-    if (jsonGetString(line, "key", tmp, sizeof(next.key)) && strlen(tmp) >= 16) strcpy(next.key, tmp); else bad = true;
-  }
-  if (jsonGetBool(line, "on", b)) next.on = b;
-  if (bad) {
+  char mac[65];
+  if (!jsonGetString(line, "mac", mac, sizeof(mac))) {
     sendAck(id, cmd, false, "bad_value");
     return;
   }
-  saveNetSettings(next);
-  xSemaphoreTake(netMutex, portMAX_DELAY);
-  netCfg = next;
-  netCfgVersion++;
-  xSemaphoreGive(netMutex);
-  sendAck(id, cmd, true);
-  sendNetStatus();
-}
-
-static void handleNetClear(uint32_t id, const char* cmd) {
-  if (origin == Origin::Net) {
-    sendAck(id, cmd, false, "forbidden");
+  if (!ble.challenge || !auth.set) {
+    sendAck(id, cmd, false, "no_challenge");
     return;
   }
-  NetSettings empty;
-  memset(&empty, 0, sizeof(empty));
-  saveNetSettings(empty);
-  xSemaphoreTake(netMutex, portMAX_DELAY);
-  netCfg = empty;
-  netCfgVersion++;
-  xSemaphoreGive(netMutex);
+  ble.challenge = false;  // single use, whatever the outcome
+  if (authLimiter.locked(millis())) {
+    sendAck(id, cmd, false, "locked");
+    return;
+  }
+  char expect[65];
+  authMac(auth.key, ble.nonce, expect);
+  if (equalConstantTime(expect, mac)) {
+    ble.authed = true;
+    authLimiter.success();
+    sendAck(id, cmd, true);
+  } else {
+    authLimiter.failure(millis());
+    sendAck(id, cmd, false, "auth_failed");
+  }
+}
+
+// ble_pass (USB only): {"pass":"<8-64 printable chars>"} sets the race-control
+// passcode; stores salt + PBKDF2 key, never the passcode.
+static void handleBlePass(const char* line, uint32_t id, const char* cmd) {
+  if (!usbOnly(id, cmd)) return;
+  if (sessionActive()) {
+    sendAck(id, cmd, false, "busy");  // derivation blocks loop() for ~0.5 s
+    return;
+  }
+  char pass[kPasscodeMax + 2];
+  if (!jsonGetString(line, "pass", pass, sizeof(pass)) || !passcodeValid(pass)) {
+    sendAck(id, cmd, false, "bad_value");
+    return;
+  }
+  esp_fill_random(auth.salt, sizeof(auth.salt));
+  auth.iterations = BLE_AUTH_ITERATIONS;
+  pbkdf2Sha256((const uint8_t*)pass, strlen(pass), auth.salt, sizeof(auth.salt), auth.iterations, auth.key,
+               sizeof(auth.key));
+  memset(pass, 0, sizeof(pass));
+  auth.set = true;
+  saveAuth();
+  ble.authed = false;  // a connected client must unlock again
+  ble.challenge = false;
+  authLimiter.reset();
   sendAck(id, cmd, true);
-  sendNetStatus();
+  sendBleStatus();
+}
+
+static void handleBleClear(uint32_t id, const char* cmd) {
+  if (!usbOnly(id, cmd)) return;
+  memset(&auth, 0, sizeof(auth));
+  saveAuth();
+  ble.authed = false;
+  ble.challenge = false;
+  sendAck(id, cmd, true);
+  sendBleStatus();
 }
 
 static void handleLine(char* line) {
@@ -790,58 +783,68 @@ static void handleLine(char* line) {
   jsonGetUint(line, "id", id);
 
   if (strcmp(cmd, "hello") == 0) {
-    if (origin == Origin::Serial) {
-      sendHello();
-      sendConfig();
-      sendStatus();
-    }
+    sendHello(replyLinks);
+    sendConfig(replyLinks);
+    sendStatus(replyLinks);
     sendAck(id, cmd, true);
   } else if (strcmp(cmd, "ping") == 0) {
     sendAck(id, cmd, true);
   } else if (strcmp(cmd, "status") == 0) {
-    if (origin == Origin::Serial) sendStatus();
-    sendAck(id, cmd, true);
-  } else if (strcmp(cmd, "start") == 0) {
-    handleStart(line, id, cmd);
-  } else if (strcmp(cmd, "stop") == 0) {
-    bool ok = timer.stop();
-    sendAck(id, cmd, ok, ok ? nullptr : "bad_state");
-  } else if (strcmp(cmd, "reset") == 0) {
-    timer.reset();
-    race.clear();
+    sendStatus(replyLinks);
     sendAck(id, cmd, true);
   } else if (strcmp(cmd, "get_config") == 0) {
-    if (origin == Origin::Serial) sendConfig();
+    sendConfig(replyLinks);
     sendAck(id, cmd, true);
+  } else if (strcmp(cmd, "sync") == 0) {
+    handleSync(line, id, cmd);
+  } else if (strcmp(cmd, "ble_status") == 0) {
+    sendBleStatus();
+    sendAck(id, cmd, true);
+  } else if (strcmp(cmd, "auth_begin") == 0) {
+    handleAuthBegin(id, cmd);
+  } else if (strcmp(cmd, "auth") == 0) {
+    handleAuth(line, id, cmd);
+  } else if (strcmp(cmd, "ble_pass") == 0) {
+    handleBlePass(line, id, cmd);
+  } else if (strcmp(cmd, "ble_clear") == 0) {
+    handleBleClear(id, cmd);
+  } else if (strcmp(cmd, "start") == 0) {
+    if (controlAllowed(id, cmd)) handleStart(line, id, cmd);
+  } else if (strcmp(cmd, "stop") == 0) {
+    if (controlAllowed(id, cmd)) {
+      bool ok = timer.stop();
+      sendAck(id, cmd, ok, ok ? nullptr : "bad_state");
+    }
+  } else if (strcmp(cmd, "reset") == 0) {
+    if (controlAllowed(id, cmd)) {
+      timer.reset();
+      race.clear();
+      sendAck(id, cmd, true);
+    }
   } else if (strcmp(cmd, "set_config") == 0) {
-    handleSetConfig(line, id, cmd);
+    if (controlAllowed(id, cmd)) handleSetConfig(line, id, cmd);
   } else if (strcmp(cmd, "diag") == 0) {
+    if (!controlAllowed(id, cmd)) return;
     bool on;
     if (!jsonGetBool(line, "on", on)) {
       sendAck(id, cmd, false, "bad_value");
     } else {
       diagMode = on;
       sendAck(id, cmd, true);
-      if (on && origin == Origin::Serial) sendStatus();
+      if (on) sendStatus(replyLinks);
     }
   } else if (strcmp(cmd, "clear_counters") == 0) {
+    if (!controlAllowed(id, cmd)) return;
     timer.clearCounters();
     overflowCount = 0;
     sendAck(id, cmd, true);
-    if (origin == Origin::Serial) sendStatus();
-  } else if (strcmp(cmd, "sync") == 0) {
-    handleSync(line, id, cmd);
-  } else if (strcmp(cmd, "net_config") == 0) {
-    handleNetConfig(line, id, cmd);
-  } else if (strcmp(cmd, "net_status") == 0) {
-    if (origin == Origin::Serial) sendNetStatus();
-    sendAck(id, cmd, true);
-  } else if (strcmp(cmd, "net_clear") == 0) {
-    handleNetClear(id, cmd);
+    sendStatus(replyLinks);
   } else {
     sendAck(id, cmd, false, "unknown_cmd");
   }
 }
+
+// ---------------------------------------------------------------- USB serial
 
 static char lineBuf[CMD_LINE_MAX];
 static uint16_t lineLen = 0;
@@ -851,12 +854,12 @@ static void readSerial() {
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\n') {
+      replyLinks = LINK_SERIAL;
       if (discardingLine) {
         discardingLine = false;
         sendError("line_too_long");
       } else if (lineLen > 0) {
         lineBuf[lineLen] = '\0';
-        origin = Origin::Serial;
         handleLine(lineBuf);
       }
       lineLen = 0;
@@ -871,402 +874,169 @@ static void readSerial() {
   }
 }
 
-static void runNetCommands() {
-  NetCommand nc;
-  while (xQueueReceive(netCmdQueue, &nc, 0) == pdTRUE) {
-    origin = Origin::Net;
-    handleLine(nc.line);
-    origin = Origin::Serial;
+// ---------------------------------------------------------------- Bluetooth
+
+static void bleLinkReset() {
+  bleTx.clear();
+  bleTxLen = 0;
+  bleTxOffset = 0;
+  bleEncoder.reset();
+  bleRx.reset();
+  ble.subscribed = false;
+  ble.authed = false;
+  ble.challenge = false;
+  ble.mtu = 23;
+}
+
+static void processBleEvents() {
+  static BleEvent ev;
+  while (xQueueReceive(bleQueue, &ev, 0) == pdTRUE) {
+    switch (ev.kind) {
+      case BleEventKind::Connect:
+        bleLinkReset();
+        ble.connected = true;
+        ble.conn = ev.conn;
+        bleConnects++;
+        break;
+      case BleEventKind::Disconnect:
+        if (ble.connected && ev.conn == ble.conn) {
+          bleLinkReset();
+          ble.connected = false;
+        }
+        break;
+      case BleEventKind::Subscribe:
+        if (ble.connected && ev.conn == ble.conn) {
+          bool on = (ev.len & 1) != 0;  // notifications bit of the CCCD
+          if (!on) bleTx.clear(), bleTxLen = 0, bleTxOffset = 0;
+          ble.subscribed = on;
+        }
+        break;
+      case BleEventKind::Mtu:
+        if (ble.connected && ev.conn == ble.conn) ble.mtu = ev.len;
+        break;
+      case BleEventKind::Frame: {
+        if (!ble.connected || ev.conn != ble.conn) break;
+        uint32_t bigBefore = bleRx.oversize();
+        FrameResult r = bleRx.push(ev.data, ev.len);
+        replyLinks = LINK_BLE;
+        if (r == FrameResult::Complete) {
+          handleLine(bleRxBuf);
+        } else if (bleRx.oversize() != bigBefore) {
+          sendError("line_too_long");
+        }
+        replyLinks = LINK_SERIAL;
+        break;
+      }
+    }
   }
 }
 
-static void updateStatusSnapshot() {
-  char buf[sizeof(statusJson)];
-  JsonWriter w(buf, sizeof(buf));
-  w.beginObject();
-  writeStatusFields(w);
-  w.endObject();
-  if (!w.ok()) return;
-  xSemaphoreTake(netMutex, portMAX_DELAY);
-  memcpy(statusJson, buf, w.length() + 1);
-  xSemaphoreGive(netMutex);
-}
-
-// ===========================================================================
-// Network task (core 0)
-
-static char syncBody[SYNC_BODY_MAX];
-static char respBody[SYNC_RESPONSE_MAX + 1];
-static uint8_t outboxImage[5 + OUTBOX_CAPACITY * sizeof(OutEvent)];
-
-static void setNetError(const char* err) {
-  xSemaphoreTake(netMutex, portMAX_DELAY);
-  strncpy(netStatus.lastErr, err, sizeof(netStatus.lastErr) - 1);
-  netStatus.lastErr[sizeof(netStatus.lastErr) - 1] = '\0';
-  xSemaphoreGive(netMutex);
-}
-
-static void setWifiState(const char* s) {
-  xSemaphoreTake(netMutex, portMAX_DELAY);
-  strncpy(netStatus.wifi, s, sizeof(netStatus.wifi) - 1);
-  netStatus.wifi[sizeof(netStatus.wifi) - 1] = '\0';
-  if (WiFi.status() == WL_CONNECTED) {
-    strncpy(netStatus.ip, WiFi.localIP().toString().c_str(), sizeof(netStatus.ip) - 1);
-    netStatus.rssi = WiFi.RSSI();
-  } else {
-    netStatus.ip[0] = '\0';
-    netStatus.rssi = 0;
+// Hands queued messages to the stack, one ATT payload (MTU - 3) per frame.
+// When the stack has no buffer free, the frame is built again next pass.
+static void pumpBle() {
+  if (!ble.connected || !ble.subscribed || bleTxHandle == 0) return;
+  size_t maxFrame = ble.mtu > 3 ? (size_t)ble.mtu - 3 : kDefaultAttPayload;
+  if (maxFrame < kDefaultAttPayload) maxFrame = kDefaultAttPayload;
+  if (maxFrame > BLE_FRAME_MAX) maxFrame = BLE_FRAME_MAX;
+  uint8_t frame[BLE_FRAME_MAX];
+  for (uint8_t i = 0; i < BLE_NOTIFY_BURST; i++) {
+    if (bleTxLen == 0) {
+      if (bleTx.empty()) return;
+      bleTxLen = bleTx.copyFront(0, bleTxMsg, sizeof(bleTxMsg));
+      bleTxOffset = 0;
+      if (bleTxLen != bleTx.frontLength()) {  // cannot happen: messages are < sizeof(bleTxMsg)
+        bleTx.pop();
+        bleTxLen = 0;
+        continue;
+      }
+    }
+    size_t used = 0;
+    size_t n = bleEncoder.build(bleTxMsg, bleTxLen, bleTxOffset, maxFrame, frame, used);
+    os_mbuf* om = ble_hs_mbuf_from_flat(frame, n);
+    if (!om) return;  // out of buffers: retry next pass
+    int rc = ble_gattc_notify_custom(ble.conn, bleTxHandle, om);  // consumes om
+    if (rc == BLE_HS_ENOMEM || rc == BLE_HS_EBUSY) return;
+    if (rc != 0) {
+      // Connection gone (the disconnect event is on its way): drop the backlog.
+      bleNotifyErrors++;
+      bleTx.clear();
+      bleTxLen = 0;
+      bleTxOffset = 0;
+      return;
+    }
+    bleEncoder.commit();
+    bleTxOffset += used;
+    if (bleTxOffset >= bleTxLen) {
+      bleTx.pop();
+      bleTxLen = 0;
+      bleTxOffset = 0;
+    }
   }
-  xSemaphoreGive(netMutex);
 }
 
-// Server clock offset learnt from responses; used to sign requests even when
-// the network has no NTP access (e.g. a closed trackside LAN).
-static bool serverTimeKnown = false;
-static int64_t serverOffsetS = 0;
+static void startBle() {
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_BT);
+  snprintf(bleName, sizeof(bleName), "%s-%02X%02X", BLE_NAME_PREFIX, mac[4], mac[5]);
 
-static uint32_t unixNow() {
-  if (serverTimeKnown) return (uint32_t)((int64_t)(millis() / 1000) + serverOffsetS);
-  time_t t = time(nullptr);
-  return t > 1600000000 ? (uint32_t)t : 0;
-}
-
-static void adoptServerTime(uint32_t t) {
-  if (t < 1600000000UL) return;
-  serverOffsetS = (int64_t)t - (int64_t)(millis() / 1000);
-  serverTimeKnown = true;
-}
-
-static void persistOutboxIfDue(uint32_t& lastPersistMs) {
-  if (!outboxDirty || millis() - lastPersistMs < OUTBOX_PERSIST_MS) return;
-  lastPersistMs = millis();
-  size_t n;
-  xSemaphoreTake(outboxMutex, portMAX_DELAY);
-  n = outbox.writeImage(outboxImage, sizeof(outboxImage));
-  outboxDirty = false;
-  xSemaphoreGive(outboxMutex);
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  prefs.begin("rbout", false);
-  prefs.putBytes("img", outboxImage, n);
-  prefs.end();
-  xSemaphoreGive(nvsMutex);
-}
-
-static void restoreOutbox() {
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  prefs.begin("rbout", true);
-  size_t n = prefs.getBytesLength("img");
-  if (n > 0 && n <= sizeof(outboxImage)) n = prefs.getBytes("img", outboxImage, n);
-  else n = 0;
-  prefs.end();
-  xSemaphoreGive(nvsMutex);
-  if (n > 0) outbox.readImage(outboxImage, n);  // undelivered events from before the reboot
-}
-
-// One signed POST: status + up to SYNC_MAX_EVENTS outbox events out; ack and
-// commands back. Returns true when the server accepted the request.
-static bool doSync(const NetSettings& n, uint32_t& lastCseq, uint32_t& epoch, uint32_t& pollMs, bool& clockSkew) {
-  clockSkew = false;
-  // ---- build body
-  JsonWriter w(syncBody, sizeof(syncBody));
-  w.beginObject();
-  w.u32("proto", PROTOCOL_VERSION);
-  w.str("dev", n.dev);
-  w.str("fw", FW_VERSION);
-  w.str("board", BOARD_NAME);
-  w.u32("boot", bootId);
-  w.u32("res_us", 1);
-  w.u32("hist", LapTimer::kHistory);
-  w.u32("epoch", epoch);
-  w.u32("cmd_done", lastCseq);
-  w.i32("rssi", WiFi.RSSI());
-  xSemaphoreTake(netMutex, portMAX_DELAY);
-  w.rawMember("status", statusJson[0] ? statusJson : "{}");  // snapshot rendered by loop()
-  xSemaphoreGive(netMutex);
-  w.beginObject("cfg");
-  writeConfigFields(w);
-  w.endObject();
-
-  uint16_t batch;
-  xSemaphoreTake(outboxMutex, portMAX_DELAY);
-  w.u32("dropped", outbox.dropped());
-  batch = outbox.batchSize(SYNC_MAX_EVENTS);
-  w.beginArray("events");
-  for (uint16_t i = 0; i < batch; i++) {
-    encodeEvent(w, outbox.at(i));
-  }
-  xSemaphoreGive(outboxMutex);
-  w.endArray();
-  w.endObject();
-  if (!w.ok()) {
-    setNetError("body_overflow");
-    return false;
-  }
-
-  // ---- sign and send
-  uint32_t ts = unixNow();
-  char sig[65];
-  signRequest(n.key, "POST", SYNC_PATH, ts, w.c_str(), w.length(), sig);
-  char tsText[12];
-  snprintf(tsText, sizeof(tsText), "%lu", (unsigned long)ts);
-
-  static WiFiClient plainClient;
-  static WiFiClientSecure secureClient;
-  static HTTPClient http;
-  bool https = strncmp(n.url, "https://", 8) == 0;
-#if HAVE_ROOT_CA
-  if (https) secureClient.setCACert(ROOT_CA_PEM);
+  NimBLEDevice::init(bleName);
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+  NimBLEDevice::setMTU(BLE_PREFERRED_MTU);
+#if BLE_REQUIRE_ENCRYPTION
+  NimBLEDevice::setSecurityAuth(true, false, true);  // bonding, no MITM (no display), LE Secure Connections
+  const uint32_t enc = NIMBLE_PROPERTY::WRITE_ENC;
 #else
-  if (https) {
-    // Never fall back to an unverified TLS connection.
-    setNetError("tls_ca_missing");
-    return false;
-  }
+  const uint32_t enc = 0;
 #endif
-  String url = String(n.url) + SYNC_PATH;
-  http.setReuse(true);
-  http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  static const char* collect[] = {"X-RB-Signature"};
-  bool began = https ? http.begin(secureClient, url) : http.begin(plainClient, url);
-  if (!began) {
-    setNetError("bad_url");
-    return false;
-  }
-  http.collectHeaders(collect, 1);
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-RB-Device", n.dev);
-  http.addHeader("X-RB-Timestamp", tsText);
-  http.addHeader("X-RB-Signature", sig);
-  int code = http.POST((uint8_t*)w.c_str(), w.length());
-  if (code <= 0) {
-    setNetError(HTTPClient::errorToString(code).c_str());
-    http.end();
-    return false;
-  }
-  int len = http.getSize();
-  if (len > SYNC_RESPONSE_MAX) {
-    setNetError("response_too_large");
-    http.end();
-    return false;
-  }
-  String resp = http.getString();
-  String respSig = http.header("X-RB-Signature");
-  http.end();
-  if (resp.length() > SYNC_RESPONSE_MAX) {
-    setNetError("response_too_large");
-    return false;
-  }
-  memcpy(respBody, resp.c_str(), resp.length() + 1);
-  size_t respLen = resp.length();
 
-  char* cursor = respBody;
-  char headerCopy[200];
+  NimBLEServer* server = NimBLEDevice::createServer();
+  server->setCallbacks(&serverCallbacks, false);
+  server->advertiseOnDisconnect(true);
+  NimBLEService* svc = server->createService(BLE_SERVICE_UUID);
+  NimBLECharacteristic* rx =
+      svc->createCharacteristic(BLE_RX_CHAR_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | enc);
+  rx->setCallbacks(&rxCallbacks);
+  NimBLECharacteristic* tx = svc->createCharacteristic(BLE_TX_CHAR_UUID, NIMBLE_PROPERTY::NOTIFY);
+  tx->setCallbacks(&txCallbacks);
+  svc->start();
 
-  if (code != 200) {
-    // Error bodies are unauthenticated; only the server time is used, and
-    // only to fix our clock for the next signature.
-    char* first = nextLine(cursor);
-    SyncHeader h;
-    if (first && parseSyncHeader(first, h) && !h.ok) {
-      if (strcmp(h.error, "clock_skew") == 0) {
-        adoptServerTime(h.time);
-        clockSkew = true;
-      }
-      char e[48];
-      snprintf(e, sizeof(e), "http_%d_%s", code, h.error);
-      setNetError(e);
-    } else {
-      char e[16];
-      snprintf(e, sizeof(e), "http_%d", code);
-      setNetError(e);
-    }
-    return false;
-  }
-
-  // ---- verify the response signature before trusting anything in it
-  char expect[65];
-  signResponse(n.key, sig, respBody, respLen, expect);
-  if (!equalConstantTime(expect, respSig.c_str())) {
-    setNetError("bad_response_sig");
-    return false;
-  }
-
-  char* first = nextLine(cursor);
-  SyncHeader h;
-  if (!first) {
-    setNetError("empty_response");
-    return false;
-  }
-  strncpy(headerCopy, first, sizeof(headerCopy) - 1);
-  headerCopy[sizeof(headerCopy) - 1] = '\0';
-  if (!parseSyncHeader(headerCopy, h) || !h.ok) {
-    setNetError("bad_response");
-    return false;
-  }
-  adoptServerTime(h.time);
-  if (h.epoch != epoch) {
-    // Backend restarted with a new command numbering: forget ours.
-    epoch = h.epoch;
-    lastCseq = 0;
-  }
-  if (h.pollMs) {
-    pollMs = h.pollMs < POLL_MS_MIN ? POLL_MS_MIN : (h.pollMs > POLL_MS_MAX ? POLL_MS_MAX : h.pollMs);
-  }
-  if (h.hasAck) {
-    xSemaphoreTake(outboxMutex, portMAX_DELAY);
-    if (outbox.ack(h.ackBoot, h.ackEid) > 0) outboxDirty = true;
-    xSemaphoreGive(outboxMutex);
-  }
-
-  // ---- remaining lines are commands, in serial-protocol form, with "id"
-  // set to the backend's command sequence number (cseq).
-  char* cmdLine;
-  while ((cmdLine = nextLine(cursor)) != nullptr) {
-    uint32_t cseq = 0;
-    if (!jsonGetUint(cmdLine, "id", cseq) || cseq <= lastCseq) continue;  // already run
-    if (strlen(cmdLine) >= CMD_LINE_MAX) {
-      lastCseq = cseq;
-      continue;
-    }
-    NetCommand nc;
-    strcpy(nc.line, cmdLine);
-    if (xQueueSend(netCmdQueue, &nc, pdMS_TO_TICKS(50)) != pdTRUE) break;  // retried next sync
-    lastCseq = cseq;
-  }
-  return true;
-}
-
-static void netTask(void*) {
-  Backoff backoff(BACKOFF_BASE_MS, BACKOFF_MAX_MS);
-  uint32_t seenVersion = 0xFFFFFFFFUL;
-  uint32_t wifiBeganMs = 0;
-  bool wifiBegun = false;
-  uint32_t lastSyncMs = 0;
-  uint32_t retryAtMs = 0;
-  uint32_t lastPersistMs = 0;
-  uint32_t lastCseq = 0;
-  uint32_t epoch = 0;
-  uint32_t pollMs = POLL_MS_DEFAULT;
-  NetSettings n;
-
-  for (;;) {
-    persistOutboxIfDue(lastPersistMs);
-
-    uint32_t version;
-    xSemaphoreTake(netMutex, portMAX_DELAY);
-    version = netCfgVersion;
-    if (version != seenVersion) n = netCfg;
-    xSemaphoreGive(netMutex);
-
-    if (version != seenVersion) {
-      seenVersion = version;
-      if (wifiBegun) WiFi.disconnect(true);
-      wifiBegun = false;
-      backoff.reset();
-      retryAtMs = 0;
-    }
-
-    bool configured = n.ssid[0] && n.url[0] && n.dev[0] && n.key[0];
-    if (!n.on || !configured) {
-      setWifiState(n.on ? "unconfigured" : "off");
-      vTaskDelay(pdMS_TO_TICKS(250));
-      continue;
-    }
-
-    if (!wifiBegun) {
-      WiFi.mode(WIFI_STA);
-      WiFi.setSleep(false);  // lower, steadier latency; the board is mains/USB powered
-      WiFi.setAutoReconnect(true);
-      WiFi.begin(n.ssid, n.pass);
-      configTime(0, 0, "pool.ntp.org", "time.google.com");
-      wifiBegun = true;
-      wifiBeganMs = millis();
-    }
-
-    if (WiFi.status() != WL_CONNECTED) {
-      setWifiState("connecting");
-      if (millis() - wifiBeganMs > WIFI_CONNECT_TIMEOUT_MS) {
-        // Restart the association; the driver's auto-reconnect can stall.
-        WiFi.disconnect(true);
-        vTaskDelay(pdMS_TO_TICKS(backoff.next(esp_random())));
-        wifiBegun = false;
-      } else {
-        vTaskDelay(pdMS_TO_TICKS(100));
-      }
-      continue;
-    }
-    setWifiState("connected");
-
-    uint32_t now = millis();
-    bool pending;
-    xSemaphoreTake(outboxMutex, portMAX_DELAY);
-    pending = !outbox.empty();
-    xSemaphoreGive(outboxMutex);
-    bool due = (now - lastSyncMs >= pollMs) || (pending && now - lastSyncMs >= EVENT_FLUSH_MS);
-    if (!due || (int32_t)(now - retryAtMs) < 0) {
-      vTaskDelay(pdMS_TO_TICKS(10));
-      continue;
-    }
-
-    lastSyncMs = now;
-    bool clockSkew = false;
-    bool ok = doSync(n, lastCseq, epoch, pollMs, clockSkew);
-    xSemaphoreTake(netMutex, portMAX_DELAY);
-    if (ok) {
-      netStatus.syncOk++;
-      netStatus.lastOkMs = millis();
-      netStatus.lastErr[0] = '\0';
-    } else {
-      netStatus.syncFail++;
-    }
-    netStatus.pollMs = pollMs;
-    netStatus.timeKnown = serverTimeKnown || time(nullptr) > 1600000000;
-    xSemaphoreGive(netMutex);
-
-    if (ok) {
-      backoff.reset();
-      retryAtMs = 0;
-    } else if (clockSkew && backoff.attempts() < 2) {
-      backoff.next(0);
-      retryAtMs = millis() + 100;  // re-sign at once with the corrected clock
-    } else {
-      retryAtMs = millis() + backoff.next(esp_random());
-    }
-  }
+  // Service UUID in the advertisement (21 of 31 bytes); the name goes in the
+  // scan response. Browsers filter on either.
+  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  NimBLEAdvertisementData advData;
+  advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  advData.setCompleteServices(NimBLEUUID(BLE_SERVICE_UUID));
+  NimBLEAdvertisementData scanData;
+  scanData.setName(bleName);
+  adv->setAdvertisementData(advData);
+  adv->setScanResponseData(scanData);
+  adv->start();  // also starts the GATT server, which assigns handles
+  bleTxHandle = tx->getHandle();
 }
 
 // ===========================================================================
 
 static uint32_t lastHeartbeatMs = 0;
 static uint32_t lastDiagMs = 0;
-static uint32_t lastSnapshotMs = 0;
 
 void setup() {
   Serial.setRxBufferSize(1024);
   Serial.begin(115200);
 
-  nvsMutex = xSemaphoreCreateMutex();
-  netMutex = xSemaphoreCreateMutex();
-  outboxMutex = xSemaphoreCreateMutex();
-  netCmdQueue = xQueueCreate(NET_CMD_QUEUE_LEN, sizeof(NetCommand));
+  memset(&ble, 0, sizeof(ble));
+  bleLinkReset();
+  bleQueue = xQueueCreate(BLE_RX_QUEUE_LEN, sizeof(BleEvent));
 
   bumpBootCounter();
   loadSettings();
-  loadNetSettings();
-  restoreOutbox();          // events from earlier boots keep their (boot, eid)
-  outbox.setBoot(bootId);   // new events use this boot
-  memset(&netStatus, 0, sizeof(netStatus));
-  strcpy(netStatus.wifi, "off");
-  netStatus.pollMs = POLL_MS_DEFAULT;
+  loadAuth();
 
   timer.setSink(onTimerEvent, nullptr);
   applySensorSettings();
-  sendHello();
-  sendConfig();
-  updateStatusSnapshot();
+  sendHello(LINK_ALL);
+  sendConfig(LINK_ALL);
 
-  xTaskCreatePinnedToCore(netTask, "net", NET_TASK_STACK, nullptr, 1, nullptr, NET_TASK_CORE);
+  startBle();
 }
 
 void loop() {
@@ -1281,7 +1051,6 @@ void loop() {
     JsonWriter w = beginMsg("warn");
     w.str("code", "edge_overflow");
     endMsg(w);
-    queueWarn("edge_overflow", false, 0, false, 0);
   }
 
   // Snapshot "no edges pending" together with the pin level and time, so a
@@ -1301,7 +1070,7 @@ void loop() {
   timer.poll(now, raw, pending);
 
   readSerial();
-  runNetCommands();
+  processBleEvents();
 
   uint32_t ms = millis();
   if (ms - lastHeartbeatMs >= HEARTBEAT_INTERVAL_MS) {
@@ -1310,10 +1079,7 @@ void loop() {
   }
   if (diagMode && ms - lastDiagMs >= DIAG_INTERVAL_MS) {
     lastDiagMs = ms;
-    sendStatus();
+    sendStatus(LINK_ALL);
   }
-  if (ms - lastSnapshotMs >= 100) {
-    lastSnapshotMs = ms;
-    updateStatusSnapshot();
-  }
+  pumpBle();
 }

@@ -125,11 +125,11 @@ export function Toasts() {
   );
 }
 
-export function SourceBadge({ source }: { source: 'serial' | 'simulation' | 'remote' }) {
-  if (source === 'remote') {
+export function SourceBadge({ source }: { source: 'serial' | 'bluetooth' | 'simulation' | 'remote' }) {
+  if (source === 'bluetooth' || source === 'remote') {
     return (
       <span className="rounded border border-line px-1.5 py-0.5 font-display text-[0.7rem] font-semibold uppercase tracking-wider text-soft">
-        Network
+        {source === 'bluetooth' ? 'Bluetooth' : 'Network'}
       </span>
     );
   }

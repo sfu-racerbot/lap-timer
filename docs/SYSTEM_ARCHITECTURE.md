@@ -7,19 +7,25 @@ Laser emitter ──beam──▶ Receiver ──DOUT──▶ UNO R3 (D2/INT0) 
 
 With the **UNO** the system runs fully offline. The dashboard is a static site served from the laptop (`npm run dev` or `npm run preview`), and it talks to the Arduino directly through the Web Serial API in Chrome or Edge.
 
-The **ESP32** (v2) adds a network path. The UNO path above still works with either board:
+The **ESP32** (v3) adds a Bluetooth LE path. The USB path above still works with either board:
 
 ```
-Receiver ──DOUT──▶ ESP32 (GPIO 27 ISR, core 1: timing) ──Wi-Fi, HMAC-signed HTTPS──▶ backend ──SSE──▶ dashboard (any browser)
-                         core 0: net task, NVS outbox                     (stores results,     sfuracerbot.ca (planned)
-                         USB serial: same protocol as the UNO               relays commands)
+Receiver ──DOUT──▶ ESP32 (GPIO 27 ISR, core 1: timing) ──Bluetooth LE (GATT, Web Bluetooth)──▶ dashboard on a laptop or phone
+                         core 0: NimBLE host task                                                  (served from sfuracerbot.ca/lap-timer/,
+                         USB serial: same protocol as the UNO ─────────(Web Serial)────────────▶    localhost or any static host)
 ```
 
-* The same `LapCore` timing code runs on both boards. On the ESP32 the edge ISR lives in IRAM and timestamps with the 1 µs `esp_timer`. The timing loop runs on core 1 and the Wi-Fi/HTTP task on core 0. They share data only through a mutex-protected outbox and a command queue, so network stalls can't delay or alter a timestamp.
-* Events carry a permanent identity (boot counter, event id) and are acknowledged only after the backend has stored them, which gives exactly-once delivery over lost responses, outages and reboots.
-* The dashboard's `RemoteTransport` turns the backend's SSE stream back into serial-protocol lines, so the same parser, engine, views and tests serve USB, network and simulation.
+There is **no Wi-Fi, no backend and no server-side code**. The website only serves static files; the browser talks to the timer directly and keeps history in its own local storage.
 
-Details: [NETWORK_API.md](NETWORK_API.md), [ESP32_SETUP.md](ESP32_SETUP.md), [RACE_FORMATS.md](RACE_FORMATS.md), [DEPLOYMENT.md](DEPLOYMENT.md).
+* The same `LapCore` timing code runs on both boards. On the ESP32 the edge ISR lives in IRAM and timestamps with the 1 µs `esp_timer`. The timing loop runs on core 1 and the NimBLE host on core 0. Bluetooth callbacks only post to a FreeRTOS queue that `loop()` drains, so radio activity can't delay or alter a timestamp.
+* The Bluetooth link carries the **same JSON messages** as USB, split into frames of at most `MTU − 3` bytes (20 by default) with a small header ([BLUETOOTH_PROTOCOL.md](BLUETOOTH_PROTOCOL.md) §2). Each link has its own `seq`; events go to both links and replies only to the link that asked.
+* Recovery reuses the serial protocol: a `seq` gap or a reconnect makes the dashboard request missing laps with `sync`. The ESP32 keeps the last 128 crossings for this.
+* Race control over Bluetooth needs a passcode set over USB (PBKDF2 key on the device, challenge–response unlock); watching needs nothing ([BLUETOOTH_PROTOCOL.md](BLUETOOTH_PROTOCOL.md) §5).
+* The dashboard's `BleTransport` presents the notifications as text, so the same parser, engine, views and tests serve USB, Bluetooth and simulation.
+
+The earlier Wi-Fi design (ESP32 → HTTPS backend / Cloudflare Worker → dashboard) is preserved in git history: commit `7f2bd70` on `main`.
+
+Details: [BLUETOOTH_PROTOCOL.md](BLUETOOTH_PROTOCOL.md), [ESP32_SETUP.md](ESP32_SETUP.md), [RACE_FORMATS.md](RACE_FORMATS.md), [ASTRO_INTEGRATION.md](ASTRO_INTEGRATION.md).
 
 ## Firmware (`firmware/`)
 
@@ -60,6 +66,7 @@ No dynamic allocation is used, and JSON is written straight to Serial with flash
 
 ```
 WebSerialTransport ─┐                          ┌─▶ React views (Timing, Diagnostics, History, Settings)
+BleTransport ───────┤ (frames → FrameAssembler)│
                     ├─ text chunks ─▶ TimingEngine ─▶ AppController ──▶ localStorage
 SimTransport ◀── VirtualDevice ─┘   (LineBuffer → parse → sequence → session)
      (random fragmentation)       ▲
@@ -72,9 +79,11 @@ SimTransport ◀── VirtualDevice ─┘   (LineBuffer → parse → sequence
 | `engine/engine.ts` | **The single event path for real and simulated data.** It handles sequence dedup and gap detection, reset detection, session state, lap dedup, resync requests, stale-link detection, and the message and error log. |
 | `engine/clock.ts` | Estimates device time from heartbeats (the minimum offset over the last 10 samples). It's used **only** for the live, estimated timer. |
 | `engine/stats.ts`, `format.ts`, `csv.ts` | Best, average and deltas. Display in ms (truncated). CSV keeps the exact µs. |
-| `transport/` | Web Serial (port picker, read loop, unplug detection) and the simulated transport. |
-| `sim/` | `VirtualDevice` emulates `main.cpp` on top of a TypeScript port of `LapCore`, plus the example-session generator. |
-| `store/controller.ts` | Commands with acks and timeouts, connection handshake, session start/stop/reset, persistence, toasts. |
+| `transport/` | Web Serial (port picker, read loop, unplug detection), Web Bluetooth (device chooser, GATT, framing, reconnect, unlock key derivation) and the simulated transport. |
+| `sim/` | `VirtualDevice` emulates the firmware on top of a TypeScript port of `LapCore`; `VirtualBlePeripheral` emulates the ESP32's GATT service (with fault injection) for tests; plus the example-session generator. |
+| `store/controller.ts` | Commands with acks and timeouts, connection handshake, Bluetooth auto-reconnect and unlock, session start/stop/reset, persistence, toasts. |
+
+The dashboard makes **no network requests**: `npm run build` fails if the bundle contains `fetch`, XHR, EventSource, WebSocket, `sendBeacon` or an API URL (`scripts/check-no-backend.mjs`), and `tests/noBackend.test.ts` runs a whole Bluetooth race with those APIs trapped.
 
 ### Official versus estimated time
 

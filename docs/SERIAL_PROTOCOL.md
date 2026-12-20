@@ -84,19 +84,20 @@ Example lap event:
 * **Arduino reset.** A new `boot` in `hello` means the device reset. If `hello` was lost, a `hb`/`status` whose `seq` and `up` both went backwards also counts. Either way, the active session becomes **interrupted**.
 * **Opening the port resets an UNO** through the DTR auto-reset circuit. Reconnecting therefore normally ends an active session on the device. See `WIRING.md` for the optional 10 µF capacitor that disables this.
 
-## ESP32 additions (firmware 2.x)
+## ESP32 additions (firmware 3.x)
 
 The ESP32 speaks the same protocol v1. A dashboard that only knows the UNO messages keeps working. Differences:
 
 | Item | ESP32 |
 |---|---|
-| `hello` | `board:"esp32"`, `res_us:1` (1 µs `esp_timer`), plus `race:1` and `net:1` capability flags. Timestamps are 64-bit microseconds since boot and never roll over in practice. |
-| Line length | Commands up to 400 bytes (room for `net_config`). |
+| `hello` | `board:"esp32"`, `res_us:1` (1 µs `esp_timer`), plus `race:1` and `ble:1` capability flags. Timestamps are 64-bit microseconds since boot and never roll over in practice. |
+| Line length | Commands up to 256 bytes. |
 | `boot` | Stored in NVS flash instead of EEPROM. |
 | Sensor input | GPIO 27 by default instead of D2. `raw` is the level on that pin. |
 | `start` | Optional `race_laps` (max 10000) and/or `race_ms` (max 86400000, i.e. 24 h). 0 or absent means no limit. Out of range → `bad_value`. See [RACE_FORMATS.md](RACE_FORMATS.md). |
 | `finish` (new message) | `sid`, `laps`, `t` (finishing crossing), `us` (total time, start crossing → finish), `why` (`laps`/`time`). Sent right after the finishing `lap`, followed by `state stopped`. |
-| `net_config` / `net_status` / `net_clear` (new commands) | Wi-Fi and backend settings. **USB only**: from the network they're refused with `ack err:"forbidden"`. See [ESP32_SETUP.md](ESP32_SETUP.md) §3. |
-| `net` (new message) | Reply to `net_status` and `net_config`: `on`, `wifi` (`off`, `unconfigured`, `connecting`, `connected`, `no_tls_ca`), `ssid`, `ip`, `rssi`, `url`, `dev`, `key_set`, `pass_set`, `tls_ca`, `pending`, `dropped`, `ok`, `fail`, `since_ok_ms`?, `err`, `poll_ms`, `time`. Never contains the password or key. |
+| History | The last 128 crossings are kept for `sync` (UNO: 16). |
+| `ble_status`, `auth_begin`, `auth`, `ble_pass`, `ble_clear` (new commands), `ble` and `auth` (new messages) | Bluetooth link status and race-control authorisation. `ble_pass` and `ble_clear` are **USB only**. See [BLUETOOTH_PROTOCOL.md](BLUETOOTH_PROTOCOL.md) §5–6. |
+| Over Bluetooth | `start`, `stop`, `reset`, `set_config`, `diag` and `clear_counters` need an unlocked connection, otherwise `ack err:"auth_required"` (or `"auth_unset"`). Over USB nothing changes. |
 
-The UNO firmware ignores `race_laps`/`race_ms`, and the dashboard then decides the finish itself and sends `stop` (see RACE_FORMATS.md). Over the network, the same messages are carried inside the sync protocol ([NETWORK_API.md](NETWORK_API.md)).
+The UNO firmware ignores `race_laps`/`race_ms`, and the dashboard then decides the finish itself and sends `stop` (see RACE_FORMATS.md). Over Bluetooth LE, the same messages are carried unchanged, split into frames ([BLUETOOTH_PROTOCOL.md](BLUETOOTH_PROTOCOL.md)). Each link (USB, Bluetooth) has its own `seq`, and replies go only to the link that sent the command.

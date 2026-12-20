@@ -108,7 +108,7 @@ If the clock error is consistent and significant, a calibration factor can be ad
 | 9.5 | Laptop sleep or lid close during a session | Behaves as in 9.2/9.3 | |
 | 9.6 | Power-cycle the UNO | Boot # increments, and settings persist (EEPROM) | |
 
-## 10. ESP32 timer (firmware 2.0.0-esp32)
+## 10. ESP32 timer (firmware 3.0.0-esp32-ble)
 
 Run §1–§8 again with the ESP32, reading *GPIO 27* wherever the tables say *D2*. The ESP32 is a **3.3 V** part, so §10.1 must pass before the receiver's DOUT is connected. Setup steps: [ESP32_SETUP.md](ESP32_SETUP.md).
 
@@ -121,21 +121,15 @@ Run §1–§8 again with the ESP32, reading *GPIO 27* wherever the tables say *D
 | 10.1.3 | Receiver DOUT, beam on and beam blocked, with the receiver powered as wired for the ESP32 | **never above 3.3 V** | | |
 | 10.1.4 | Receiver works reliably on 3.3 V (if powered from 3V3) | detects every pass in §6 | | |
 
-### 10.2 Network link
+### 10.2 USB
 
 | # | Check | Expected | Result |
 |---|---|---|---|
-| 10.2.1 | Provision with `net_config` (USB) | `ack ok`, `net.wifi = connected`, `ok` counting up | |
-| 10.2.2 | `net_status` never shows the password or key | only `pass_set`/`key_set` | |
-| 10.2.3 | Website (Network timer): start, 10 laps, stop | Website laps identical to the USB log (same `us` values) | |
-| 10.2.4 | Lap delivery delay (stopwatch from crossing to website row) | about 1 s or less on a good link; record it | |
-| 10.2.5 | Turn the Wi-Fi router/hotspot off for 2 min during a session, then on | Timing continues; laps appear after reconnect, none duplicated or missing; `pending` returns to 0 | |
-| 10.2.6 | Stop the backend for 2 min during a session, then restart it | As 10.2.5 | |
-| 10.2.7 | Power-cycle the ESP32 mid-session | Website marks the session *interrupted*, delivered laps kept, boot # increments, settings and network config persist | |
-| 10.2.8 | Wrong key provisioned | `err` = `http_401_bad_signature`, no data accepted | |
-| 10.2.9 | Weakest-signal spot at the track (`rssi`) | record dBm; > −75 dBm preferred | |
-| 10.2.10 | 30-minute networked session | no `dropped` events, `fail` count recorded | |
-| 10.2.11 | Connecting USB (dashboard) while networked | Record whether the board resets on port open (auto-reset circuit) | |
+| 10.2.1 | Connect USB (dashboard): start, 10 laps, stop | Same behaviour as the UNO | |
+| 10.2.2 | Connecting USB while a Bluetooth session runs | Record whether the board resets on port open (auto-reset circuit) | |
+| 10.2.3 | Power-cycle the ESP32 mid-session | Session marked *interrupted*, laps kept, boot # increments, settings and passcode persist | |
+
+Bluetooth checks are in §11.
 
 ### 10.3 Race format
 
@@ -144,9 +138,54 @@ Run §1–§8 again with the ESP32, reading *GPIO 27* wherever the tables say *D
 | 10.3.1 | 3-lap race heat | Heat stops itself on the 3rd lap; a 4th crossing is not counted | |
 | 10.3.2 | Two heats of the same race | Standings and winner shown in History and `/races` | |
 
+## 11. Bluetooth LE (ESP32)
+
+Protocol and behaviour: [BLUETOOTH_PROTOCOL.md](BLUETOOTH_PROTOCOL.md). Serve the dashboard over HTTPS or `http://localhost`. Record the **exact device, OS and browser version** for each row: support differs between platforms, and iPhone/iPad browsers are expected to fail (no Web Bluetooth).
+
+### 11.1 Discovery and connection
+
+| # | Check | Expected | Device / OS / browser | Result |
+|---|---|---|---|---|
+| 11.1.1 | Windows laptop, Chrome or Edge: **Connect Bluetooth** | Chooser lists `RB-LapTimer-XXXX`; connects within ~5 s; hello shows `ble:1` | | |
+| 11.1.2 | macOS laptop, Chrome | As 11.1.1 (macOS asks for Bluetooth permission for the browser the first time) | | |
+| 11.1.3 | Android phone, Chrome | As 11.1.1; note whether Location had to be on | | |
+| 11.1.4 | iPhone (Safari and Chrome) | Dashboard explains Bluetooth is not available; USB/Bluetooth buttons disabled; simulation and history still work | | |
+| 11.1.5 | Firefox (desktop) | Same explanation as 11.1.4 | | |
+| 11.1.6 | Page over plain `http://<LAN IP>` | Banner: secure connection required | | |
+| 11.1.7 | Two timers powered | Both listed with different names; the chosen one connects | | |
+| 11.1.8 | Second browser tries to connect while one is connected | Timer not listed / connection refused; first connection unaffected | | |
+| 11.1.9 | Diagnostics → Bluetooth: `mtu` | Record the negotiated MTU per platform | | |
+
+### 11.2 Race control
+
+| # | Check | Expected | Result |
+|---|---|---|---|
+| 11.2.1 | Over Bluetooth, no passcode set: Start | Refused: "no Bluetooth passcode is set" | |
+| 11.2.2 | Over USB: Settings → Bluetooth → set passcode | `ack ok`; `ble_status` shows `pass_set`, never the passcode | |
+| 11.2.3 | Time to set the passcode (PBKDF2 on the ESP32) | Record ms; expected under ~1 s | |
+| 11.2.4 | Over Bluetooth: wrong passcode 6 times | 6th answer `locked`; lock time shown | |
+| 11.2.5 | Correct passcode | Unlocked; Start/Stop/Reset/settings work. Record unlock time on the phone | |
+| 11.2.6 | Watch-only browser (not unlocked) | Live laps shown; Start refused with "Unlock race control" | |
+| 11.2.7 | Power-cycle: passcode persists, unlock still needed | | |
+| 11.2.8 | (Optional) build with `-DBLE_REQUIRE_ENCRYPTION=1` on each platform | Record whether pairing prompts appear and control works | |
+
+### 11.3 Reliability and recovery
+
+| # | Check | Expected | Result |
+|---|---|---|---|
+| 11.3.1 | Start, 10 laps, stop over Bluetooth with USB logging at the same time | Bluetooth laps identical to the USB log (same `us`) | |
+| 11.3.2 | Lap display delay (crossing → row on the phone) | record; expected well under 1 s | |
+| 11.3.3 | Walk out of range for 1 min during a session, then back | Dashboard shows reconnecting; reconnects by itself; unlock restored; missed laps appear once, none duplicated | |
+| 11.3.4 | Turn the laptop's Bluetooth off and on mid-session | As 11.3.3 | |
+| 11.3.5 | Phone screen locked for 2 min mid-session | Record what the browser does; laps recovered on return | |
+| 11.3.6 | Range: distance at which the link drops, line of sight, at the track | record m; ≥ 10 m needed at the start line | |
+| 11.3.7 | Motor/ESC running next to the timer | No missed laps, no extra disconnects | |
+| 11.3.8 | 30-minute Bluetooth session, diagnostics on | `tx_drop` 0; record `rx_lost`, `connects` | |
+| 11.3.9 | Power bank at the track | Stays on with the timer idle for 30 min | |
+
 ## Sign-off
 
 | Tester | Date | Firmware | Dashboard commit | Notes |
 |---|---|---|---|---|
 | | | 1.0.0 (UNO) | | |
-| | | 2.0.0-esp32 | | |
+| | | 3.0.0-esp32-ble | | |

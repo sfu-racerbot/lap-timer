@@ -63,7 +63,8 @@ This is optional, and the system works without it.
 
 * If the receiver must run at 5 V, put a level shifter or a resistor divider (e.g. 10 kΩ / 20 kΩ) between DOUT and GPIO 27, and re-check the timing in HARDWARE_TESTING §8, because a divider slows the edges slightly.
 * The same notes on short or twisted wiring and the 100 nF decoupling capacitor apply.
-* Power the ESP32 from USB-C (laptop, or a USB power bank at the track). Wi-Fi transmit bursts draw several hundred mA, so use a decent cable and supply.
+* Power the ESP32 from USB (laptop, or a USB power bank at the track). Bluetooth LE draws far less than Wi-Fi did, but some power banks switch off below about 50–100 mA, so check that the bank stays on with the timer idle (HARDWARE_TESTING §11).
+* Keep the board out of metal enclosures and away from the motor/ESC wiring: the Bluetooth antenna is the PCB trace at the end of the module.
 * The laser emitter wiring doesn't change.
 
 ## Laptop side

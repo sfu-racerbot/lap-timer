@@ -1,8 +1,8 @@
-// Local browser storage (localStorage). In USB and simulation mode, data
-// stays on this computer. With a network timer, sessions are also stored by
-// the backend and can be re-imported from there.
+// Local browser storage (localStorage). Session history, race results and
+// preferences stay in this browser on this device; nothing is uploaded.
+// Export CSV from History to keep or share results. Secrets (the Bluetooth
+// race-control passcode) are never stored here.
 
-import { DEFAULT_API_BASE, DEFAULT_TIMER_ID } from '../config';
 import type { Session } from '../engine/session';
 
 const SESSIONS_KEY = 'racerbot.sessions.v1';
@@ -16,9 +16,6 @@ export interface Prefs {
   raceName: string;
   raceLaps: number; // 0 = no lap target
   raceTimeLimitS: number; // 0 = no time limit
-  /** Network timer settings. */
-  apiBase: string;
-  timerId: string;
 }
 
 export function defaultPrefs(): Prefs {
@@ -29,8 +26,6 @@ export function defaultPrefs(): Prefs {
     raceName: '',
     raceLaps: 5,
     raceTimeLimitS: 0,
-    apiBase: DEFAULT_API_BASE,
-    timerId: DEFAULT_TIMER_ID,
   };
 }
 
@@ -90,8 +85,6 @@ export function loadPrefs(): Prefs {
       raceName: str(p.raceName, d.raceName),
       raceLaps: num(p.raceLaps, d.raceLaps, 10000),
       raceTimeLimitS: num(p.raceTimeLimitS, d.raceTimeLimitS, 86400),
-      apiBase: str(p.apiBase, d.apiBase) || d.apiBase,
-      timerId: str(p.timerId, d.timerId),
     };
   } catch {
     return d;

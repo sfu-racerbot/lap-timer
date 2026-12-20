@@ -1,7 +1,7 @@
 // RaceCore — decides when a timed heat is complete. Hardware-independent.
 //
 // A single beam cannot tell vehicles apart, so a "race" here is one vehicle
-// running one heat; several heats are ranked afterwards (dashboard/backend,
+// running one heat; several heats are ranked afterwards (in the dashboard,
 // see docs/RACE_FORMATS.md). The device decides completion itself, from its
 // own crossing timestamps, so the finish never depends on network latency.
 //

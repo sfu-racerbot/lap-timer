@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { LapChart } from '../components/LapChart';
+import { UnlockPanel } from '../components/BluetoothPanels';
 import { LapTable } from '../components/LapTable';
 import { SimPanel } from '../components/SimPanel';
 import { Button, Field, inputClass, Modal, Panel, Stat } from '../components/ui';
@@ -13,7 +14,7 @@ import { useController, useFrameClock, useSnapshot } from '../store/useControlle
 export function TimingView() {
   const c = useController();
   const snap = useSnapshot();
-  const { session, link, prefs, history, sim } = snap;
+  const { session, link, prefs, history, sim, ble } = snap;
   const [confirmReset, setConfirmReset] = useState(false);
 
   const laps = session?.laps ?? [];
@@ -57,6 +58,7 @@ export function TimingView() {
   return (
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]">
       <div className="flex min-w-0 flex-col gap-4">
+        {link.mode === 'bluetooth' && link.status === 'connected' && !ble.authed && <UnlockPanel />}
         {/* Hero */}
         <section className="relative overflow-hidden rounded-md border border-line bg-panel">
           <div className="absolute inset-y-0 left-0 w-1 bg-red" aria-hidden />
